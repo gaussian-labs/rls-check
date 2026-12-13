@@ -1,0 +1,29 @@
+{
+  "name": "rls-check",
+  "version": "0.2.0",
+  "description": "Sub-second PGlite WASM borrow checker for Postgres & Supabase Row-Level Security (RLS)",
+  "type": "module",
+  "bin": {
+    "rls-check": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test dist/tests/*.test.js"
+  },
+  "keywords": [
+    "supabase",
+    "postgres",
+    "rls",
+    "pglite",
+    "security",
+    "claude-code"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@electric-sql/pglite": "^0.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

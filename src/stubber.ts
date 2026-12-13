@@ -1,0 +1,239 @@
+/**
+ * Deterministic Supabase/Postgres bootstrap shims & SQL preprocessor for PGlite WASM.
+ * Allows mature production Supabase migrations (using auth.uid(), auth.jwt(),
+ * storage.objects, extensions.*, pg_net, pg_cron, publications, etc.) to replay
+ * cleanly inside PGlite without crashing.
+ */
+
+export const SUPABASE_BOOTSTRAP_SQL = `
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    CREATE ROLE anon NOLOGIN NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    CREATE ROLE authenticated NOLOGIN NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_admin') THEN
+    CREATE ROLE supabase_admin NOLOGIN NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_auth_admin') THEN
+    CREATE ROLE supabase_auth_admin NOLOGIN NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_storage_admin') THEN
+    CREATE ROLE supabase_storage_admin NOLOGIN NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dashboard_user') THEN
+    CREATE ROLE dashboard_user NOLOGIN NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN
+    CREATE ROLE authenticator NOLOGIN NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgbouncer') THEN
+    CREATE ROLE pgbouncer NOLOGIN NOINHERIT;
+  END IF;
+END
+$$;
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated, service_role;
+
+CREATE SCHEMA IF NOT EXISTS extensions;
+GRANT USAGE ON SCHEMA extensions TO anon, authenticated, service_role;
+
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA extensions;
+
+CREATE OR REPLACE FUNCTION public.uuid_generate_v4()
+RETURNS uuid
+LANGUAGE sql
+VOLATILE
+AS $$
+  SELECT gen_random_uuid();
+$$;
+
+CREATE OR REPLACE FUNCTION extensions.moddatetime()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.moddatetime()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RETURN NEW;
+END;
+$$;
+
+CREATE SCHEMA IF NOT EXISTS cron;
+CREATE OR REPLACE FUNCTION cron.schedule(job_name text, schedule text, command text)
+RETURNS bigint
+LANGUAGE sql
+AS $$
+  SELECT 1::bigint;
+$$;
+CREATE OR REPLACE FUNCTION cron.unschedule(job_name text)
+RETURNS boolean
+LANGUAGE sql
+AS $$
+  SELECT true;
+$$;
+
+CREATE SCHEMA IF NOT EXISTS net;
+CREATE SCHEMA IF NOT EXISTS vault;
+CREATE SCHEMA IF NOT EXISTS realtime;
+GRANT USAGE ON SCHEMA realtime TO anon, authenticated, service_role;
+
+CREATE SCHEMA IF NOT EXISTS auth;
+GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+
+CREATE TABLE IF NOT EXISTS auth.users (
+  id uuid PRIMARY KEY,
+  email text,
+  raw_user_meta_data jsonb DEFAULT '{}'::jsonb,
+  raw_app_meta_data jsonb DEFAULT '{}'::jsonb,
+  created_at timestamptz DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION auth.jwt()
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT COALESCE(NULLIF(current_setting('request.jwt.claims', true), ''), '{}')::jsonb;
+$$;
+
+CREATE OR REPLACE FUNCTION auth.uid()
+RETURNS uuid
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT NULLIF(auth.jwt() ->> 'sub', '')::uuid;
+$$;
+
+CREATE OR REPLACE FUNCTION auth.role()
+RETURNS text
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT COALESCE(NULLIF(auth.jwt() ->> 'role', ''), current_user::text);
+$$;
+
+CREATE OR REPLACE FUNCTION auth.email()
+RETURNS text
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT NULLIF(auth.jwt() ->> 'email', '');
+$$;
+
+GRANT EXECUTE ON FUNCTION auth.jwt() TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION auth.role() TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION auth.email() TO anon, authenticated, service_role;
+
+CREATE SCHEMA IF NOT EXISTS storage;
+GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+
+CREATE TABLE IF NOT EXISTS storage.buckets (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  public boolean DEFAULT false,
+  created_at timestamptz DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS storage.objects (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  bucket_id text REFERENCES storage.buckets(id),
+  name text,
+  owner uuid,
+  created_at timestamptz DEFAULT now()
+);
+
+ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+GRANT ALL ON storage.buckets TO anon, authenticated, service_role;
+GRANT ALL ON storage.objects TO anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION storage.foldername(name text)
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT string_to_array(regexp_replace(name, '/[^/]+$', ''), '/');
+$$;
+
+CREATE OR REPLACE FUNCTION storage.filename(name text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT regexp_replace(name, '^.*/', '');
+$$;
+
+CREATE OR REPLACE FUNCTION storage.extension(name text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT CASE WHEN position('.' in storage.filename(name)) > 0
+    THEN regexp_replace(storage.filename(name), '^.*\.', '')
+    ELSE ''
+  END;
+$$;
+
+GRANT EXECUTE ON FUNCTION storage.foldername(text) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION storage.filename(text) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION storage.extension(text) TO anon, authenticated, service_role;
+`;
+
+const UNSUPPORTED_EXT_RE =
+  /CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting)["']?[^;]*;/gi;
+
+const PUBLICATION_RE =
+  /(?:CREATE|ALTER|DROP)\s+PUBLICATION\s+[^;]*;/gi;
+
+const CRON_SCHEDULE_RE =
+  /(?:SELECT|PERFORM)\s+cron\.schedule\s*\([^;]*\)\s*;/gi;
+
+const NET_HTTP_RE =
+  /(?:SELECT|PERFORM)\s+net\.http_(?:get|post)\s*\([^;]*\)\s*;/gi;
+
+export function preprocessMigrationSQL(rawSql: string): { sql: string; warnings: string[] } {
+  const warnings: string[] = [];
+  let sql = rawSql;
+
+  sql = sql.replace(UNSUPPORTED_EXT_RE, (match, extName: string) => {
+    warnings.push(`Stubbed unsupported PGlite extension '${extName}'`);
+    return `-- [rls-check stubbed] ${match.replace(/\r?\n/g, " ")}`;
+  });
+
+  sql = sql.replace(PUBLICATION_RE, (match) => {
+    warnings.push("Stubbed PUBLICATION statement for local PGlite replay");
+    return `-- [rls-check stubbed] ${match.replace(/\r?\n/g, " ")}`;
+  });
+
+  sql = sql.replace(CRON_SCHEDULE_RE, (match) => {
+    warnings.push("Stubbed cron.schedule() call for local replay");
+    return `-- [rls-check stubbed] ${match.replace(/\r?\n/g, " ")}`;
+  });
+
+  sql = sql.replace(NET_HTTP_RE, (match) => {
+    warnings.push("Stubbed net.http_*() call for local replay");
+    return `-- [rls-check stubbed] ${match.replace(/\r?\n/g, " ")}`;
+  });
+
+  sql = sql.replace(/CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+/gi, "CREATE $1INDEX ");
+  sql = sql.replace(/DROP\s+INDEX\s+CONCURRENTLY\s+/gi, "DROP INDEX ");
+
+  return { sql, warnings };
+}

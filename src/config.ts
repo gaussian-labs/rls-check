@@ -1,0 +1,76 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+
+export type FailOnLevel = "critical" | "high" | "medium";
+
+export interface RlsConfig {
+  anonAllowed: string[];
+  ignoreTables: string[];
+  failOn: FailOnLevel;
+}
+
+const DEFAULT_CONFIG: RlsConfig = {
+  anonAllowed: [],
+  ignoreTables: ["schema_migrations", "spatial_ref_sys"],
+  failOn: "high",
+};
+
+function parseStringArray(raw: string): string[] {
+  const inner = raw.trim().replace(/^\[/, "").replace(/\]$/, "");
+  if (!inner.trim()) return [];
+  return inner
+    .split(",")
+    .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+    .filter(Boolean);
+}
+
+export function parseRlsToml(content: string): RlsConfig {
+  const cfg: RlsConfig = {
+    anonAllowed: [...DEFAULT_CONFIG.anonAllowed],
+    ignoreTables: [...DEFAULT_CONFIG.ignoreTables],
+    failOn: DEFAULT_CONFIG.failOn,
+  };
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line || line.startsWith("[")) continue;
+    const eq = line.indexOf("=");
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim().toLowerCase();
+    const val = line.slice(eq + 1).trim();
+
+    if (key === "anon_allowed") {
+      cfg.anonAllowed = parseStringArray(val);
+    } else if (key === "ignore_tables") {
+      cfg.ignoreTables = Array.from(new Set([...DEFAULT_CONFIG.ignoreTables, ...parseStringArray(val)]));
+    } else if (key === "fail_on") {
+      const cleaned = val.replace(/^["']|["']$/g, "").toLowerCase();
+      if (cleaned === "critical" || cleaned === "high" || cleaned === "medium") {
+        cfg.failOn = cleaned;
+      }
+    }
+  }
+  return cfg;
+}
+
+export function loadRlsConfig(migrationsDir: string, explicitConfigPath?: string): RlsConfig {
+  if (explicitConfigPath) {
+    const abs = path.resolve(explicitConfigPath);
+    if (!existsSync(abs)) {
+      throw new Error(`Config file not found: ${abs}`);
+    }
+    return parseRlsToml(readFileSync(abs, "utf8"));
+  }
+
+  const candidates = [
+    path.resolve("rls.toml"),
+    path.resolve(migrationsDir, "..", "rls.toml"),
+    path.resolve(migrationsDir, "..", "..", "rls.toml"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) {
+      return parseRlsToml(readFileSync(c, "utf8"));
+    }
+  }
+  return { ...DEFAULT_CONFIG };
+}
