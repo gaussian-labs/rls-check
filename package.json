@@ -8,8 +8,19 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test dist/tests/*.test.js"
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "prepublishOnly": "npm run build"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gaussian-labs/rls-check.git"
+  },
+  "homepage": "https://github.com/gaussian-labs/rls-check#readme",
   "keywords": [
     "supabase",
     "postgres",
