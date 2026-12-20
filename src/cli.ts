@@ -2,7 +2,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { loadRlsConfig } from "./config.js";
-import { formatSarifReport, formatTextReport } from "./diagnostics.js";
+import { diffContracts, readContract, writeContract } from "./contract.js";
+import { formatMarkdownReport, formatSarifReport, formatTextReport } from "./diagnostics.js";
 import { runRlsCheck } from "./prober.js";
 
 function findMigrationsDir(explicitDir?: string): string {
@@ -49,11 +50,25 @@ function installClaudeHook(projectDir: string) {
   console.log(`Installed Claude Code PostToolUse hook in ${settingsPath}`);
 }
 
+function blockingSeveritySet(failOn: string): Set<string> {
+  return failOn === "critical"
+    ? new Set(["CRITICAL"])
+    : failOn === "medium"
+      ? new Set(["CRITICAL", "HIGH", "MEDIUM"])
+      : new Set(["CRITICAL", "HIGH"]);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args[0] === "-h" || args[0] === "--help") {
     console.log(
-      "Usage:\n  rls-check [migrations-dir] [--format text|json|sarif] [--config rls.toml]\n  rls-check init [--dir .]"
+      [
+        "Usage:",
+        "  rls-check [migrations-dir] [--format text|json|sarif|markdown] [--config rls.toml]",
+        "  rls-check contract [migrations-dir] [--write [rls.contract.json]] [--accept-existing] [--config rls.toml]",
+        "  rls-check diff [migrations-dir] [--base rls.contract.json] [--format text|json|markdown] [--config rls.toml]",
+        "  rls-check init [--dir .]",
+      ].join("\n")
     );
     process.exit(0);
   }
@@ -65,18 +80,34 @@ async function main() {
     process.exit(0);
   }
 
+  const subcommand = args[0] === "contract" || args[0] === "diff" ? args[0] : "check";
+  const rest = subcommand === "check" ? args : args.slice(1);
+
   let format = "text";
   let configPath: string | undefined;
   let dirArg: string | undefined;
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--format" && args[i + 1]) {
-      format = args[i + 1];
-      i++;
-    } else if (args[i] === "--config" && args[i + 1]) {
-      configPath = args[i + 1];
-      i++;
-    } else if (!args[i].startsWith("-")) {
-      dirArg = args[i];
+  let basePath = "rls.contract.json";
+  let writeFlag = false;
+  let writePath = "rls.contract.json";
+  let acceptExisting = false;
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--format" && rest[i + 1]) {
+      format = rest[++i];
+    } else if (a === "--config" && rest[i + 1]) {
+      configPath = rest[++i];
+    } else if (a === "--base" && rest[i + 1]) {
+      basePath = rest[++i];
+    } else if (a === "--write") {
+      writeFlag = true;
+      if (rest[i + 1] && !rest[i + 1].startsWith("-")) {
+        writePath = rest[++i];
+      }
+    } else if (a === "--accept-existing") {
+      acceptExisting = true;
+    } else if (!a.startsWith("-")) {
+      dirArg = a;
     }
   }
 
@@ -87,20 +118,71 @@ async function main() {
     ignoreTables: cfg.ignoreTables,
   });
 
+  if (subcommand === "contract") {
+    const blocking = report.findings.filter((f) => f.severity === "CRITICAL" || f.severity === "HIGH");
+    if (writeFlag) {
+      if (blocking.length > 0 && !acceptExisting) {
+        console.error(
+          `Refusing to write ${writePath}: found ${blocking.length} active CRITICAL/HIGH issue(s). Fix them first or pass --accept-existing to record them explicitly in acceptedFindings.`
+        );
+        console.error(formatTextReport(report));
+        process.exit(1);
+      }
+      const contractToWrite = { ...report.contract };
+      if (blocking.length > 0 && acceptExisting) {
+        contractToWrite.acceptedFindings = Array.from(
+          new Set(blocking.map((f) => `${f.ruleId}:${f.table}`))
+        ).sort();
+      }
+      writeContract(path.resolve(writePath), contractToWrite);
+      console.log(
+        `Wrote ${writePath}${
+          contractToWrite.acceptedFindings?.length
+            ? ` (acceptedFindings: ${contractToWrite.acceptedFindings.length})`
+            : ""
+        }`
+      );
+      process.exit(0);
+    }
+    console.log(JSON.stringify(report.contract, null, 2));
+    process.exit(0);
+  }
+
+  if (subcommand === "diff") {
+    const absBase = path.resolve(basePath);
+    if (!existsSync(absBase)) {
+      throw new Error(`Base contract not found: ${absBase}. Generate one with \`rls-check contract --write\`.`);
+    }
+    const baseContract = readContract(absBase);
+    const drifts = diffContracts(baseContract, report.contract);
+    const accepted = new Set(baseContract.acceptedFindings || []);
+    const blockingSeverities = blockingSeveritySet(cfg.failOn);
+    const unacceptedFindings = report.findings.filter(
+      (f) => blockingSeverities.has(f.severity) && !accepted.has(`${f.ruleId}:${f.table}`)
+    );
+    const hasWidening = drifts.some((d) => d.kind === "widening");
+
+    if (format === "json") {
+      console.log(JSON.stringify({ ...report, drifts, unacceptedFindings }, null, 2));
+    } else if (format === "markdown") {
+      console.log(formatMarkdownReport({ ...report, findings: unacceptedFindings }, drifts));
+    } else {
+      console.log(formatTextReport({ ...report, findings: unacceptedFindings }, drifts));
+    }
+    process.exit(hasWidening || unacceptedFindings.length > 0 ? 1 : 0);
+  }
+
   if (format === "json") {
     console.log(JSON.stringify(report, null, 2));
   } else if (format === "sarif") {
     console.log(formatSarifReport(report));
+  } else if (format === "markdown") {
+    console.log(formatMarkdownReport(report));
   } else {
     console.log(formatTextReport(report));
   }
 
-  const blockingSeverities =
-    cfg.failOn === "critical"
-      ? new Set(["CRITICAL"])
-      : cfg.failOn === "medium"
-        ? new Set(["CRITICAL", "HIGH", "MEDIUM"])
-        : new Set(["CRITICAL", "HIGH"]);
+  const blockingSeverities = blockingSeveritySet(cfg.failOn);
   const hasBlocking = report.findings.some((f) => blockingSeverities.has(f.severity));
   process.exit(hasBlocking ? 1 : 0);
 }

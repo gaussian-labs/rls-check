@@ -1,6 +1,6 @@
 {
   "name": "rls-check",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Sub-second PGlite WASM borrow checker for Postgres & Supabase Row-Level Security (RLS)",
   "type": "module",
   "bin": {

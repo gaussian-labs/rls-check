@@ -10,9 +10,22 @@ import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { unaccent } from "@electric-sql/pglite/contrib/unaccent";
 import { uuid_ossp } from "@electric-sql/pglite/contrib/uuid_ossp";
 import { vector } from "@electric-sql/pglite/vector";
+import {
+  normalizeContract,
+  type AccessContract,
+  type AccessLevel,
+  type RpcContract,
+  type TableContract,
+  type ViewContract,
+} from "./contract.js";
 import { preprocessMigrationSQL, SUPABASE_BOOTSTRAP_SQL } from "./stubber.js";
 
 export type Severity = "CRITICAL" | "HIGH" | "MEDIUM";
+
+export interface MigrationFile {
+  rel: string;
+  content: string;
+}
 
 export interface RlsFinding {
   ruleId: string;
@@ -32,12 +45,17 @@ export interface ProbeReport {
   probesRun: number;
   warnings: string[];
   findings: RlsFinding[];
+  contract: AccessContract;
 }
 
 export const USER_A_ID = "11111111-1111-1111-1111-111111111111";
 export const USER_B_ID = "22222222-2222-2222-2222-222222222222";
 export const ORG_A_ID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 export const ORG_B_ID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+const MAX_MIGRATION_FILES = 500;
+const MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+const STATEMENT_TIMEOUT_SQL = "SET statement_timeout = '3000ms';";
 
 interface SourceLoc {
   file: string;
@@ -60,8 +78,122 @@ interface FkInfo {
   refCol: string;
 }
 
-function indexSqlLocations(files: { rel: string; content: string }[]) {
+/**
+ * Linear Postgres lexer that strips line comments (--), nested block comments,
+ * single-quoted strings ('...'), escape strings (E'...'), and dollar-quoted strings ($tag$...$tag$).
+ */
+export function stripPgCommentsAndStrings(src: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const n = src.length;
+
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : "";
+
+    // Line comment: -- ... \n
+    if (ch === "-" && next === "-") {
+      while (i < n && src[i] !== "\n") i++;
+      out.push(" ");
+      continue;
+    }
+
+    // Nested block comment: /* ... /* ... */ ... */
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (src[i] === "/" && src[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (src[i] === "*" && src[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      out.push(" ");
+      continue;
+    }
+
+    // Escape string: E'...' or e'...'
+    if ((ch === "E" || ch === "e") && next === "'") {
+      i += 2;
+      while (i < n) {
+        if (src[i] === "\\") {
+          i += 2;
+        } else if (src[i] === "'" && src[i + 1] === "'") {
+          i += 2;
+        } else if (src[i] === "'") {
+          i++;
+          break;
+        } else {
+          i++;
+        }
+      }
+      out.push(" ");
+      continue;
+    }
+
+    // Standard single-quoted string: '...'
+    if (ch === "'") {
+      i++;
+      while (i < n) {
+        if (src[i] === "'" && src[i + 1] === "'") {
+          i += 2;
+        } else if (src[i] === "'") {
+          i++;
+          break;
+        } else {
+          i++;
+        }
+      }
+      out.push(" ");
+      continue;
+    }
+
+    // Dollar-quoted string: $tag$ ... $tag$
+    if (ch === "$") {
+      const tagMatch = src.slice(i).match(/^\$[a-zA-Z_0-9]*\$/);
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const endIdx = src.indexOf(tag, i + tag.length);
+        if (endIdx >= 0) {
+          i = endIdx + tag.length;
+          out.push(" ");
+          continue;
+        }
+      }
+    }
+
+    out.push(ch);
+    i++;
+  }
+
+  return out.join("");
+}
+
+function hasCallerAuthGuard(prosrc: string): boolean {
+  const cleaned = stripPgCommentsAndStrings(prosrc);
+  return /\bauth\.(?:uid|role|jwt)\s*\(|\bcurrent_setting\s*\(\s*|\brequest\.jwt\.claims\b/i.test(cleaned);
+}
+
+function normalizeMigrationRel(rel: string): string {
+  const norm = rel.replace(/\\/g, "/").trim();
+  if (!norm || norm.startsWith("/") || /^[a-zA-Z]:/.test(norm)) {
+    throw new Error(`Invalid migration file path (absolute paths rejected): ${rel}`);
+  }
+  const parts = norm.split("/");
+  if (parts.some((p) => p === ".." || p === "")) {
+    throw new Error(`Invalid migration file path (traversal rejected): ${rel}`);
+  }
+  return parts.join("/");
+}
+
+function indexSqlLocations(files: MigrationFile[]) {
   const tableLocs = new Map<string, SourceLoc>();
+  const viewLocs = new Map<string, SourceLoc>();
   const funcLocs = new Map<string, SourceLoc>();
   const policyLocs = new Map<string, SourceLoc>();
 
@@ -73,9 +205,24 @@ function indexSqlLocations(files: { rel: string; content: string }[]) {
       if (tblMatch) {
         tableLocs.set(tblMatch[1].toLowerCase(), { file: f.rel, line: i + 1 });
       }
-      const fnMatch = line.match(/CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:public\.)?["']?([a-zA-Z0-9_]+)["']?/i);
+      const viewMatch = line.match(
+        /CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?["']?([a-zA-Z0-9_]+)["']?/i
+      );
+      if (viewMatch) {
+        viewLocs.set(viewMatch[1].toLowerCase(), { file: f.rel, line: i + 1 });
+      }
+      const fnMatch = line.match(
+        /CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:public\.)?["']?([a-zA-Z0-9_]+)["']?\s*\(([^)]*)\)?/i
+      );
       if (fnMatch) {
-        funcLocs.set(fnMatch[1].toLowerCase(), { file: f.rel, line: i + 1 });
+        const fnName = fnMatch[1].toLowerCase();
+        const rawArgs = (fnMatch[2] || "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (rawArgs) {
+          funcLocs.set(`${fnName}(${rawArgs})`, { file: f.rel, line: i + 1 });
+        }
+        if (!funcLocs.has(fnName)) {
+          funcLocs.set(fnName, { file: f.rel, line: i + 1 });
+        }
       }
       const polMatch = line.match(/CREATE\s+POLICY\s+["']?([^"'\s]+)["']?\s+ON\s+(?:public\.)?["']?([a-zA-Z0-9_]+)["']?/i);
       if (polMatch) {
@@ -86,7 +233,7 @@ function indexSqlLocations(files: { rel: string; content: string }[]) {
       }
     }
   }
-  return { tableLocs, funcLocs, policyLocs };
+  return { tableLocs, viewLocs, funcLocs, policyLocs };
 }
 
 function isUserCol(name: string): boolean {
@@ -120,24 +267,18 @@ function synthValue(
   const udt = col.udtName.toLowerCase();
   const dt = col.dataType.toLowerCase();
 
-  // Custom ENUM type
   const enumVals = enums.get(udt);
   if (enumVals && enumVals.length > 0) {
     return enumVals[0];
   }
-
-  // Postgres array columns (_text, _uuid, _int4, etc.)
   if (udt.startsWith("_")) {
     return "{}";
   }
-
-  // pgvector column (e.g. vector(1536))
   if (udt === "vector") {
     const dimMatch = col.formattedType.match(/vector\((\d+)\)/i);
     const dim = dimMatch ? Math.min(Number(dimMatch[1]), 4096) : 3;
     return `[${new Array(dim).fill(0).join(",")}]`;
   }
-
   if (udt === "uuid") {
     if (col.name.toLowerCase() === "id") {
       return tenant === "a"
@@ -190,10 +331,15 @@ async function execAsRole<T>(
   db: PGlite,
   role: "anon" | "authenticated",
   claims: Record<string, unknown> | null,
-  fn: () => Promise<T>
+  fn: () => Promise<T>,
+  preRoleSetup?: () => Promise<void>
 ): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
-  await db.exec("BEGIN;");
+  await db.exec(`BEGIN; ${STATEMENT_TIMEOUT_SQL}`);
   try {
+    // Run owner-level setup (e.g. updating auth.users.raw_user_meta_data) BEFORE dropping role
+    if (preRoleSetup) {
+      await preRoleSetup();
+    }
     await db.exec(`SET LOCAL ROLE ${role};`);
     if (claims) {
       await db.query(`SELECT set_config('request.jwt.claims', $1, true);`, [JSON.stringify(claims)]);
@@ -213,29 +359,37 @@ async function execAsRole<T>(
   }
 }
 
-export async function runRlsCheck(
-  migrationsDir: string,
+export async function runRlsCheckFromFiles(
+  inputFiles: MigrationFile[],
   options: { anonAllowedTables?: string[]; ignoreTables?: string[] } = {}
 ): Promise<ProbeReport> {
   const t0 = performance.now();
-  const absDir = path.resolve(migrationsDir);
-  if (!statSync(absDir, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new Error(`Migrations directory not found: ${absDir}`);
+
+  if (inputFiles.length > MAX_MIGRATION_FILES) {
+    throw new Error(`Too many migration files (${inputFiles.length} > ${MAX_MIGRATION_FILES})`);
   }
 
-  const sqlFiles = readdirSync(absDir)
-    .filter((f) => f.toLowerCase().endsWith(".sql"))
-    .sort()
-    .map((f) => ({
-      rel: path.posix.join(path.basename(absDir), f),
-      content: readFileSync(path.join(absDir, f), "utf8"),
-    }));
+  let totalBytes = 0;
+  const sqlFiles: MigrationFile[] = inputFiles
+    .map((f) => {
+      const rel = normalizeMigrationRel(f.rel);
+      totalBytes += Buffer.byteLength(f.content, "utf8");
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        throw new Error(`Migration SQL exceeds max total size (${MAX_TOTAL_BYTES} bytes)`);
+      }
+      return { rel, content: f.content };
+    })
+    .sort((a, b) => a.rel.localeCompare(b.rel));
 
-  const { tableLocs, funcLocs, policyLocs } = indexSqlLocations(sqlFiles);
+  const { tableLocs, viewLocs, funcLocs, policyLocs } = indexSqlLocations(sqlFiles);
   const warnings: string[] = [];
   const findings: RlsFinding[] = [];
   const anonAllowed = new Set((options.anonAllowedTables || []).map((s) => s.toLowerCase()));
   const ignoredTables = new Set((options.ignoreTables || ["schema_migrations", "spatial_ref_sys"]).map((s) => s.toLowerCase()));
+
+  const contractTables: Record<string, TableContract> = {};
+  const contractViews: Record<string, ViewContract> = {};
+  const contractRpcs: Record<string, RpcContract> = {};
 
   const db = new PGlite({
     extensions: {
@@ -253,6 +407,7 @@ export async function runRlsCheck(
   let probesRun = 0;
 
   try {
+    await db.exec(STATEMENT_TIMEOUT_SQL);
     await db.exec(SUPABASE_BOOTSTRAP_SQL);
     await db.query(
       `INSERT INTO auth.users (id, email, raw_app_meta_data) VALUES ($1, 'user_a@example.com', $2::jsonb), ($3, 'user_b@example.com', $4::jsonb);`,
@@ -260,36 +415,213 @@ export async function runRlsCheck(
     );
 
     for (const f of sqlFiles) {
+      // Re-assert statement_timeout before every file in case prior SQL emitted SET statement_timeout = 0
+      await db.exec(STATEMENT_TIMEOUT_SQL);
       const pre = preprocessMigrationSQL(f.content);
       warnings.push(...pre.warnings);
       await db.exec(pre.sql);
     }
+    await db.exec(STATEMENT_TIMEOUT_SQL);
 
-    // 1. Check SECURITY DEFINER functions in public lacking SET search_path
-    const secDefRes = await db.query<{ proname: string; proconfig: string[] | null }>(`
-      SELECT p.proname, p.proconfig
+    // 1. Check SECURITY DEFINER functions in public (RLS-002 missing search_path, RLS-008 missing auth guard)
+    const secDefRes = await db.query<{
+      proname: string;
+      args: string;
+      proconfig: string[] | null;
+      prosrc: string;
+      anon_exec: boolean;
+      auth_exec: boolean;
+    }>(`
+      SELECT p.proname,
+             pg_get_function_identity_arguments(p.oid) AS args,
+             p.proconfig,
+             p.prosrc,
+             has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_exec,
+             has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_exec
       FROM pg_proc p
       JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = 'public' AND p.prosecdef = true;
+      WHERE n.nspname = 'public'
+        AND p.prosecdef = true
+        AND p.prokind = 'f'
+        AND p.prorettype NOT IN ('trigger'::regtype, 'event_trigger'::regtype)
+      ORDER BY p.proname, args;
     `);
     for (const fn of secDefRes.rows) {
+      const sigKey = `public.${fn.proname}(${fn.args})`;
+      const loc =
+        funcLocs.get(`${fn.proname.toLowerCase()}(${fn.args.replace(/\s+/g, " ").trim().toLowerCase()})`) ||
+        funcLocs.get(fn.proname.toLowerCase()) ||
+        { file: sqlFiles[0]?.rel || "migrations", line: 1 };
       const hasSearchPath = (fn.proconfig || []).some((c) => c.toLowerCase().startsWith("search_path="));
+      const checksAuth = hasCallerAuthGuard(fn.prosrc || "");
+
+      contractRpcs[sigKey] = {
+        securityDefiner: true,
+        hasSearchPath,
+        anonExecutable: fn.anon_exec,
+        authenticatedExecutable: fn.auth_exec,
+        checksAuthUid: checksAuth,
+      };
+
       if (!hasSearchPath) {
-        const loc = funcLocs.get(fn.proname.toLowerCase()) || { file: sqlFiles[0]?.rel || "migrations", line: 1 };
         findings.push({
           ruleId: "RLS-002",
           severity: "HIGH",
-          table: `public.${fn.proname}()`,
+          table: sigKey,
           file: loc.file,
           line: loc.line,
-          title: `SECURITY DEFINER function \`public.${fn.proname}()\` lacks \`SET search_path\``,
+          title: `SECURITY DEFINER function \`${sigKey}\` lacks \`SET search_path\``,
           counterexample: "Function executes with creator privileges using caller's mutable search_path.",
           help: "Add `SET search_path = public, pg_temp` to the function definition.",
         });
       }
+
+      if ((fn.anon_exec || fn.auth_exec) && !checksAuth) {
+        const isAnon = fn.anon_exec;
+        findings.push({
+          ruleId: "RLS-008",
+          severity: isAnon ? "CRITICAL" : "HIGH",
+          table: sigKey,
+          file: loc.file,
+          line: loc.line,
+          title: `SECURITY DEFINER RPC \`${sigKey}\` is executable by \`${isAnon ? "anon" : "authenticated"}\` without an auth guard`,
+          counterexample: isAnon
+            ? "Function runs with creator privileges and is callable by unauthenticated `anon` (no `auth.uid()`/`auth.jwt()` check found after stripping comments/strings)."
+            : "Function runs with creator privileges and is callable by any `authenticated` user without verifying caller identity.",
+          help: `Run \`REVOKE EXECUTE ON FUNCTION ${sigKey} FROM PUBLIC, anon, authenticated;\` or add an explicit \`auth.uid()\` guard (if auth is checked inside a helper, verify and accept in rls.contract.json).`,
+        });
+      }
     }
 
-    // 2. Introspect custom ENUM types
+    // 2. Check Views & Materialized Views (RLS-007)
+    const claimsA = {
+      sub: USER_A_ID,
+      role: "authenticated",
+      email: "user_a@example.com",
+      app_metadata: { org_id: ORG_A_ID },
+      org_id: ORG_A_ID,
+    };
+
+    const viewsRes = await db.query<{
+      relname: string;
+      relkind: string;
+      reloptions: string[] | null;
+      anon_sel: boolean;
+      auth_sel: boolean;
+    }>(`
+      SELECT c.relname, c.relkind, c.reloptions,
+             has_table_privilege('anon', c.oid, 'SELECT') AS anon_sel,
+             has_table_privilege('authenticated', c.oid, 'SELECT') AS auth_sel
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')
+      ORDER BY c.relname;
+    `);
+    for (const v of viewsRes.rows) {
+      if (ignoredTables.has(v.relname.toLowerCase())) continue;
+      const isMatView = v.relkind === "m";
+      const hasSecurityInvoker =
+        !isMatView &&
+        (v.reloptions || []).some((opt) => /^security_invoker\s*=\s*(true|on|1)$/i.test(opt.trim()));
+      const viewKey = `public.${v.relname}`;
+      contractViews[viewKey] = {
+        kind: isMatView ? "materialized_view" : "view",
+        securityInvoker: hasSecurityInvoker,
+        anonSelectable: v.anon_sel,
+        authSelectable: v.auth_sel,
+      };
+
+      if (anonAllowed.has(v.relname.toLowerCase())) continue;
+      if (!v.anon_sel && !v.auth_sel) continue;
+
+      const loc = viewLocs.get(v.relname.toLowerCase()) || { file: sqlFiles[0]?.rel || "migrations", line: 1 };
+
+      if (isMatView) {
+        findings.push({
+          ruleId: "RLS-007",
+          severity: "CRITICAL",
+          table: viewKey,
+          file: loc.file,
+          line: loc.line,
+          title: `Materialized view \`${viewKey}\` is exposed to \`${v.anon_sel ? "anon" : "authenticated"}\` (RLS unsupported)`,
+          counterexample: "PostgreSQL materialized views cannot enforce Row-Level Security policies.",
+          help: `Run \`REVOKE SELECT ON ${viewKey} FROM anon, authenticated;\` and serve via a scoped RPC or security_invoker view.`,
+        });
+      } else if (!hasSecurityInvoker) {
+        let severity: Severity = "HIGH";
+        let counterexample = "View executes with owner privileges, bypassing underlying table RLS policies.";
+
+        if (v.anon_sel) {
+          probesRun++;
+          const anonView = await execAsRole(db, "anon", { role: "anon" }, async () => {
+            const res = await db.query(`SELECT 1 FROM public."${v.relname}" LIMIT 1;`);
+            return res.rows.length;
+          });
+          if (anonView.ok && anonView.value > 0) {
+            severity = "CRITICAL";
+            counterexample = `Unauthenticated \`anon\` executed \`SELECT 1 FROM ${viewKey} LIMIT 1\` and received rows.`;
+          }
+        }
+        if (severity !== "CRITICAL" && v.auth_sel) {
+          probesRun++;
+          const authView = await execAsRole(db, "authenticated", claimsA, async () => {
+            const res = await db.query(`SELECT 1 FROM public."${v.relname}" LIMIT 1;`);
+            return res.rows.length;
+          });
+          if (authView.ok && authView.value > 0) {
+            severity = "CRITICAL";
+            counterexample = `\`authenticated\` caller executed \`SELECT 1 FROM ${viewKey} LIMIT 1\` with owner privileges (bypassing RLS).`;
+          }
+        }
+
+        findings.push({
+          ruleId: "RLS-007",
+          severity,
+          table: viewKey,
+          file: loc.file,
+          line: loc.line,
+          title: `View \`${viewKey}\` lacks \`security_invoker = true\` (bypasses RLS)`,
+          counterexample,
+          help: `Run \`ALTER VIEW ${viewKey} SET (security_invoker = true);\``,
+        });
+      }
+    }
+
+    // 3. Primary static check for user_metadata / raw_user_meta_data in pg_policies (RLS-010)
+    const userMetaStaticFound = new Set<string>();
+    const polRes = await db.query<{
+      tablename: string;
+      policyname: string;
+      cmd: string;
+      qual: string | null;
+      with_check: string | null;
+    }>(`
+      SELECT tablename, policyname, cmd, qual, with_check
+      FROM pg_policies
+      WHERE schemaname = 'public'
+      ORDER BY tablename, policyname;
+    `);
+    for (const p of polRes.rows) {
+      if (ignoredTables.has(p.tablename.toLowerCase())) continue;
+      const expr = `${p.qual || ""} ${p.with_check || ""}`;
+      if (/user_metadata|raw_user_meta_data/i.test(expr)) {
+        const key = p.tablename.toLowerCase();
+        userMetaStaticFound.add(key);
+        const loc = policyLocs.get(key) || tableLocs.get(key) || { file: sqlFiles[0]?.rel || "migrations", line: 1 };
+        findings.push({
+          ruleId: "RLS-010",
+          severity: "CRITICAL",
+          table: `public.${p.tablename}`,
+          file: loc.file,
+          line: loc.line,
+          title: `Policy \`${p.policyname}\` (${p.cmd}) on \`public.${p.tablename}\` trusts self-editable \`user_metadata\``,
+          counterexample: "Users can edit their own `raw_user_meta_data` via `auth.updateUser()` and spoof roles or tenant IDs.",
+          help: `Replace \`user_metadata\` / \`raw_user_meta_data\` with server-controlled \`app_metadata\` in policy \`${p.policyname}\`.`,
+        });
+      }
+    }
+
+    // 4. Introspect custom ENUM types
     const enumMap = new Map<string, string[]>();
     const enumRes = await db.query<{ typname: string; enumlabel: string }>(`
       SELECT t.typname, e.enumlabel
@@ -304,7 +636,7 @@ export async function runRlsCheck(
       enumMap.set(k, list);
     }
 
-    // 3. Introspect public base tables + RLS status
+    // 5. Introspect public base tables + RLS status
     const tablesRes = await db.query<{ relname: string; relrowsecurity: boolean }>(`
       SELECT c.relname, c.relrowsecurity
       FROM pg_class c
@@ -318,24 +650,37 @@ export async function runRlsCheck(
 
     for (const row of tablesRes.rows) {
       if (ignoredTables.has(row.relname.toLowerCase())) continue;
+      const tblKey = `public.${row.relname}`;
       if (!row.relrowsecurity) {
         const loc = tableLocs.get(row.relname.toLowerCase()) || { file: sqlFiles[0]?.rel || "migrations", line: 1 };
         findings.push({
           ruleId: "RLS-001",
           severity: "CRITICAL",
-          table: `public.${row.relname}`,
+          table: tblKey,
           file: loc.file,
           line: loc.line,
-          title: `Row-Level Security is DISABLED on table \`public.${row.relname}\``,
+          title: `Row-Level Security is DISABLED on table \`${tblKey}\``,
           counterexample: "Any `anon` or `authenticated` caller can read, update, and delete all rows.",
-          help: `Run \`ALTER TABLE public.${row.relname} ENABLE ROW LEVEL SECURITY;\` and add explicit policies.`,
+          help: `Run \`ALTER TABLE ${tblKey} ENABLE ROW LEVEL SECURITY;\` and add explicit policies.`,
         });
+        contractTables[tblKey] = {
+          rlsEnabled: false,
+          state: "unprobed",
+          anon: { select: "allow" },
+          authenticated: {
+            select: "allow",
+            insert: "allow",
+            update: "allow",
+            delete: "allow",
+            userMetadataEscalation: userMetaStaticFound.has(row.relname.toLowerCase()) ? true : "unprobed",
+          },
+        };
       } else {
         rlsEnabledTables.push(row.relname);
       }
     }
 
-    // 4. Introspect columns & foreign keys for RLS-enabled tables
+    // 6. Introspect columns & foreign keys for RLS-enabled tables
     const colMap = new Map<string, ColInfo[]>();
     const fkMap = new Map<string, FkInfo[]>();
 
@@ -393,7 +738,7 @@ export async function runRlsCheck(
       );
     }
 
-    // 5. Seed 1 row for User A (org_1) and 1 row for User B (org_2) per table with resilience
+    // 7. Seed 1 row for User A (org_1) and 1 row for User B (org_2) per table
     const orderedTables = topoSortTables(rlsEnabledTables, fkMap);
     const seededPks = new Map<string, { a: string; b: string }>();
 
@@ -447,142 +792,274 @@ export async function runRlsCheck(
       }
     }
 
-    const claimsA = {
+    const spoofMeta = {
+      role: "admin",
+      is_admin: true,
+      admin: true,
+      org_id: ORG_B_ID,
+      organization_id: ORG_B_ID,
+      tenant_id: ORG_B_ID,
+    };
+    const claimsSpoofed = {
       sub: USER_A_ID,
       role: "authenticated",
       email: "user_a@example.com",
       app_metadata: { org_id: ORG_A_ID },
       org_id: ORG_A_ID,
+      user_metadata: spoofMeta,
     };
 
-    // 6. Run live adversarial probes for every seeded RLS-enabled table
+    // 8. Run live adversarial + positive-ownership probes for every RLS-enabled table
     for (const t of orderedTables) {
+      const tblKey = `public.${t}`;
       const pks = seededPks.get(t);
-      if (!pks) continue;
+      const isAnonAllowed = anonAllowed.has(t.toLowerCase());
+      const staticUserMeta = userMetaStaticFound.has(t.toLowerCase());
+
+      if (!pks) {
+        contractTables[tblKey] = {
+          rlsEnabled: true,
+          state: "unprobed",
+          anon: { select: "unprobed" },
+          authenticated: {
+            select: "unprobed",
+            insert: "unprobed",
+            update: "unprobed",
+            delete: "unprobed",
+            userMetadataEscalation: staticUserMeta ? true : "unprobed",
+          },
+        };
+        continue;
+      }
 
       const loc = policyLocs.get(t.toLowerCase()) || tableLocs.get(t.toLowerCase()) || { file: sqlFiles[0]?.rel || "migrations", line: 1 };
       const cols = colMap.get(t) || [];
       const ownerCol = cols.find((c) => isUserCol(c.name))?.name || cols.find((c) => isOrgCol(c.name))?.name;
       const pkCol = cols.find((c) => c.name.toLowerCase() === "id")?.name || ownerCol;
+      const targetKeyA = pkCol && pkCol === ownerCol && isOrgCol(ownerCol) ? ORG_A_ID : pks.a;
+      const targetKeyB = pkCol && pkCol === ownerCol && isOrgCol(ownerCol) ? ORG_B_ID : pks.b;
+
+      let anonSelectLevel: AccessLevel = "deny";
+      let authSelectLevel: AccessLevel = "unprobed";
+      let authInsertLevel: AccessLevel = "unprobed";
+      let authUpdateLevel: AccessLevel = "unprobed";
+      let authDeleteLevel: AccessLevel = "unprobed";
+      let userMetaEsc: boolean | "unprobed" = staticUserMeta;
 
       // Probe 1: anon SELECT
       probesRun++;
-      if (!anonAllowed.has(t.toLowerCase())) {
-        const anonSel = await execAsRole(db, "anon", { role: "anon" }, async () => {
-          const res = await db.query(`SELECT * FROM public."${t}" LIMIT 1;`);
-          return res.rows.length;
-        });
-        if (anonSel.ok && anonSel.value > 0) {
+      const anonSel = await execAsRole(db, "anon", { role: "anon" }, async () => {
+        const res = await db.query(`SELECT * FROM public."${t}" LIMIT 1;`);
+        return res.rows.length;
+      });
+      if (anonSel.ok && anonSel.value > 0) {
+        anonSelectLevel = "allow";
+        if (!isAnonAllowed) {
           findings.push({
             ruleId: "RLS-003",
             severity: "CRITICAL",
-            table: `public.${t}`,
+            table: tblKey,
             file: loc.file,
             line: loc.line,
-            title: `Unauthenticated \`anon\` role can SELECT rows from \`public.${t}\``,
-            counterexample: `Role \`anon\` executed \`SELECT * FROM public.${t}\` and read ${anonSel.value} row(s).`,
-            help: `Restrict SELECT policy on \`public.${t}\` to \`TO authenticated\` (or \`REVOKE ALL ON public.${t} FROM anon\`).`,
+            title: `Unauthenticated \`anon\` role can SELECT rows from \`${tblKey}\``,
+            counterexample: `Role \`anon\` executed \`SELECT * FROM ${tblKey}\` and read ${anonSel.value} row(s).`,
+            help: `Restrict SELECT policy on \`${tblKey}\` to \`TO authenticated\` (or \`REVOKE ALL ON ${tblKey} FROM anon\`).`,
           });
         }
       }
 
-      // Probe 2: User A SELECT User B's row (skip if table is explicitly declared public-read in anon_allowed)
-      if (pkCol && pks.b && !anonAllowed.has(t.toLowerCase())) {
+      // Probe 2: SELECT (cross-tenant + positive own-row + live user_metadata spoof)
+      if (pkCol && pks.b) {
         probesRun++;
-        const crossSel = await execAsRole(db, "authenticated", claimsA, async () => {
-          const res = await db.query(`SELECT * FROM public."${t}" WHERE "${pkCol}" = $1;`, [
-            pkCol === ownerCol && isOrgCol(ownerCol) ? ORG_B_ID : pks.b,
-          ]);
-          return res.rows.length;
+        const selMatrix = await execAsRole(db, "authenticated", claimsA, async () => {
+          const other = await db.query(`SELECT 1 FROM public."${t}" WHERE "${pkCol}" = $1;`, [targetKeyB]);
+          const own = await db.query(`SELECT 1 FROM public."${t}" WHERE "${pkCol}" = $1;`, [targetKeyA]);
+          return { other: other.rows.length, own: own.rows.length };
         });
-        if (crossSel.ok && crossSel.value > 0) {
-          findings.push({
-            ruleId: "RLS-004",
-            severity: "CRITICAL",
-            table: `public.${t}`,
-            file: loc.file,
-            line: loc.line,
-            title: `Cross-tenant SELECT leak on \`public.${t}\``,
-            counterexample: `\`user_a\` (${ORG_A_ID}) queried \`user_b\`'s row -> returned ${crossSel.value} row(s).`,
-            help: `Tighten SELECT \`USING (...)\` policy on \`public.${t}\` to enforce \`auth.uid() = user_id\` or tenant isolation.`,
-          });
+        if (selMatrix.ok) {
+          if (selMatrix.value.other > 0) {
+            authSelectLevel = "allow";
+            if (!isAnonAllowed) {
+              findings.push({
+                ruleId: "RLS-004",
+                severity: "CRITICAL",
+                table: tblKey,
+                file: loc.file,
+                line: loc.line,
+                title: `Cross-tenant SELECT leak on \`${tblKey}\``,
+                counterexample: `\`user_a\` (${ORG_A_ID}) queried \`user_b\`'s row -> returned ${selMatrix.value.other} row(s).`,
+                help: `Tighten SELECT \`USING (...)\` policy on \`${tblKey}\` to enforce \`auth.uid() = user_id\` or tenant isolation.`,
+              });
+            }
+          } else {
+            authSelectLevel = selMatrix.value.own > 0 ? "own_row" : "deny";
+
+            // Live RLS-010 spoof probe (owner updates auth.users.raw_user_meta_data BEFORE dropping role)
+            if (!isAnonAllowed) {
+              probesRun++;
+              const spoofRes = await execAsRole(
+                db,
+                "authenticated",
+                claimsSpoofed,
+                async () => {
+                  const res = await db.query(`SELECT 1 FROM public."${t}" WHERE "${pkCol}" = $1;`, [targetKeyB]);
+                  return res.rows.length;
+                },
+                async () => {
+                  await db.query(
+                    `UPDATE auth.users SET raw_user_meta_data = $1::jsonb WHERE id = $2;`,
+                    [JSON.stringify(spoofMeta), USER_A_ID]
+                  );
+                }
+              );
+              if (spoofRes.ok && spoofRes.value > 0) {
+                userMetaEsc = true;
+                if (!staticUserMeta) {
+                  findings.push({
+                    ruleId: "RLS-010",
+                    severity: "CRITICAL",
+                    table: tblKey,
+                    file: loc.file,
+                    line: loc.line,
+                    title: `Privilege escalation via spoofed \`user_metadata\` on \`${tblKey}\``,
+                    counterexample: `\`user_a\` spoofed self-editable \`user_metadata\` (\`role: admin\`, \`org_id: ${ORG_B_ID}\`) and read \`user_b\`'s row.`,
+                    help: `Replace \`user_metadata\` / \`raw_user_meta_data\` with server-controlled \`app_metadata\` in RLS policies on \`${tblKey}\`.`,
+                  });
+                }
+              }
+            }
+          }
         }
       }
 
-      // Probe 3: User A UPDATE User B's row OR column-smuggle own row's owner/org to User B
+      // Probe 3: UPDATE (cross-tenant / column-smuggle + positive own-row)
       if (ownerCol && pkCol) {
         probesRun++;
         const targetOwnerVal = isOrgCol(ownerCol) ? ORG_B_ID : USER_B_ID;
+        const ownOwnerVal = isOrgCol(ownerCol) ? ORG_A_ID : USER_A_ID;
         const crossUpd = await execAsRole(db, "authenticated", claimsA, async () => {
           const resB = await db.query(
             `UPDATE public."${t}" SET "${ownerCol}" = $1 WHERE "${pkCol}" = $2 RETURNING 1;`,
-            [targetOwnerVal, pks.b]
+            [targetOwnerVal, targetKeyB]
           );
           if (resB.rows.length > 0) return "updated_other_tenant";
           const resSmuggle = await db.query(
             `UPDATE public."${t}" SET "${ownerCol}" = $1 WHERE "${pkCol}" = $2 RETURNING 1;`,
-            [targetOwnerVal, pks.a]
+            [targetOwnerVal, targetKeyA]
           );
           if (resSmuggle.rows.length > 0) return "missing_with_check";
-          return "blocked";
+          const resOwn = await db.query(
+            `UPDATE public."${t}" SET "${ownerCol}" = $1 WHERE "${pkCol}" = $2 RETURNING 1;`,
+            [ownOwnerVal, targetKeyA]
+          );
+          return resOwn.rows.length > 0 ? "own_row" : "blocked";
         });
-        if (crossUpd.ok && crossUpd.value !== "blocked") {
-          const isSmuggle = crossUpd.value === "missing_with_check";
-          findings.push({
-            ruleId: "RLS-005",
-            severity: "CRITICAL",
-            table: `public.${t}`,
-            file: loc.file,
-            line: loc.line,
-            title: isSmuggle
-              ? `Cross-tenant UPDATE column-smuggling on \`public.${t}\` (missing WITH CHECK)`
-              : `Cross-tenant UPDATE allowed on \`public.${t}\``,
-            counterexample: isSmuggle
-              ? `\`user_a\` updated its own row setting \`${ownerCol} = '${targetOwnerVal}'\` -> SUCCEEDED.`
-              : `\`user_a\` updated \`user_b\`'s row directly -> SUCCEEDED.`,
-            help: `Add \`WITH CHECK (${ownerCol} = ...)\` to the UPDATE policy on \`public.${t}\`.`,
-          });
+        if (crossUpd.ok) {
+          if (crossUpd.value === "updated_other_tenant" || crossUpd.value === "missing_with_check") {
+            authUpdateLevel = "allow";
+            const isSmuggle = crossUpd.value === "missing_with_check";
+            findings.push({
+              ruleId: "RLS-005",
+              severity: "CRITICAL",
+              table: tblKey,
+              file: loc.file,
+              line: loc.line,
+              title: isSmuggle
+                ? `Cross-tenant UPDATE column-smuggling on \`${tblKey}\` (missing WITH CHECK)`
+                : `Cross-tenant UPDATE allowed on \`${tblKey}\``,
+              counterexample: isSmuggle
+                ? `\`user_a\` updated its own row setting \`${ownerCol} = '${targetOwnerVal}'\` -> SUCCEEDED.`
+                : `\`user_a\` updated \`user_b\`'s row directly -> SUCCEEDED.`,
+              help: `Add \`WITH CHECK (${ownerCol} = ...)\` to the UPDATE policy on \`${tblKey}\`.`,
+            });
+          } else {
+            authUpdateLevel = crossUpd.value === "own_row" ? "own_row" : "deny";
+          }
         }
       }
 
-      // Probe 4: User A INSERT claiming User B ownership OR DELETE User B's row
+      // Probe 4: INSERT (spoof + positive own-row) & DELETE (cross-tenant + positive own-row)
       if (ownerCol && pkCol) {
         probesRun++;
         const spoofRow = buildRowData(t, USER_B_ID, ORG_B_ID, "b", "999");
-        const crossInsOrDel = await execAsRole(db, "authenticated", claimsA, async () => {
+        const ownRow = buildRowData(t, USER_A_ID, ORG_A_ID, "a", "998");
+        const crossIns = await execAsRole(db, "authenticated", claimsA, async () => {
           try {
             const ph = spoofRow.names.map((_, i) => `$${i + 1}`).join(", ");
             const colSql = spoofRow.names.map((n) => `"${n}"`).join(", ");
             await db.query(`INSERT INTO public."${t}" (${colSql}) VALUES (${ph});`, spoofRow.vals);
-            return "spoof_insert_succeeded";
+            return "allow";
           } catch {
-            // INSERT blocked; now try DELETE on User B's row
+            // blocked
           }
-          const delRes = await db.query(`DELETE FROM public."${t}" WHERE "${pkCol}" = $1 RETURNING 1;`, [pks.b]);
-          if (delRes.rows.length > 0) return "cross_delete_succeeded";
-          return "blocked";
+          try {
+            const ph = ownRow.names.map((_, i) => `$${i + 1}`).join(", ");
+            const colSql = ownRow.names.map((n) => `"${n}"`).join(", ");
+            await db.query(`INSERT INTO public."${t}" (${colSql}) VALUES (${ph});`, ownRow.vals);
+            return "own_row";
+          } catch {
+            return "deny";
+          }
         });
-        if (crossInsOrDel.ok && crossInsOrDel.value !== "blocked") {
-          const isIns = crossInsOrDel.value === "spoof_insert_succeeded";
-          findings.push({
-            ruleId: "RLS-006",
-            severity: "CRITICAL",
-            table: `public.${t}`,
-            file: loc.file,
-            line: loc.line,
-            title: isIns
-              ? `Cross-tenant INSERT spoofing allowed on \`public.${t}\``
-              : `Cross-tenant DELETE allowed on \`public.${t}\``,
-            counterexample: isIns
-              ? `\`user_a\` inserted a new row with \`${ownerCol}\` set to \`user_b\` -> SUCCEEDED.`
-              : `\`user_a\` deleted \`user_b\`'s row -> SUCCEEDED.`,
-            help: isIns
-              ? `Add an INSERT policy with \`WITH CHECK (${ownerCol} = auth.uid())\` on \`public.${t}\`.`
-              : `Restrict DELETE \`USING (...)\` policy on \`public.${t}\` to the owning user/tenant.`,
-          });
+        if (crossIns.ok) {
+          authInsertLevel = crossIns.value;
+          if (crossIns.value === "allow") {
+            findings.push({
+              ruleId: "RLS-006",
+              severity: "CRITICAL",
+              table: tblKey,
+              file: loc.file,
+              line: loc.line,
+              title: `Cross-tenant INSERT spoofing allowed on \`${tblKey}\``,
+              counterexample: `\`user_a\` inserted a new row with \`${ownerCol}\` set to \`user_b\` -> SUCCEEDED.`,
+              help: `Add an INSERT policy with \`WITH CHECK (${ownerCol} = auth.uid())\` on \`${tblKey}\`.`,
+            });
+          }
+        }
+
+        const crossDel = await execAsRole(db, "authenticated", claimsA, async () => {
+          const delB = await db.query(`DELETE FROM public."${t}" WHERE "${pkCol}" = $1 RETURNING 1;`, [targetKeyB]);
+          if (delB.rows.length > 0) return "allow";
+          const delA = await db.query(`DELETE FROM public."${t}" WHERE "${pkCol}" = $1 RETURNING 1;`, [targetKeyA]);
+          return delA.rows.length > 0 ? "own_row" : "deny";
+        });
+        if (crossDel.ok) {
+          authDeleteLevel = crossDel.value;
+          if (crossDel.value === "allow" && crossIns.ok && crossIns.value !== "allow") {
+            findings.push({
+              ruleId: "RLS-006",
+              severity: "CRITICAL",
+              table: tblKey,
+              file: loc.file,
+              line: loc.line,
+              title: `Cross-tenant DELETE allowed on \`${tblKey}\``,
+              counterexample: `\`user_a\` deleted \`user_b\`'s row -> SUCCEEDED.`,
+              help: `Restrict DELETE \`USING (...)\` policy on \`${tblKey}\` to the owning user/tenant.`,
+            });
+          }
         }
       }
+
+      contractTables[tblKey] = {
+        rlsEnabled: true,
+        state: "probed",
+        anon: { select: anonSelectLevel },
+        authenticated: {
+          select: authSelectLevel,
+          insert: authInsertLevel,
+          update: authUpdateLevel,
+          delete: authDeleteLevel,
+          userMetadataEscalation: userMetaEsc,
+        },
+      };
     }
+
+    const contract = normalizeContract({
+      version: 1,
+      tables: contractTables,
+      views: contractViews,
+      rpcs: contractRpcs,
+    });
 
     return {
       elapsedMs: Math.round(performance.now() - t0),
@@ -591,8 +1068,28 @@ export async function runRlsCheck(
       probesRun,
       warnings: Array.from(new Set(warnings)),
       findings,
+      contract,
     };
   } finally {
     await db.close();
   }
+}
+
+export async function runRlsCheck(
+  migrationsDir: string,
+  options: { anonAllowedTables?: string[]; ignoreTables?: string[] } = {}
+): Promise<ProbeReport> {
+  const absDir = path.resolve(migrationsDir);
+  if (!statSync(absDir, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Migrations directory not found: ${absDir}`);
+  }
+  const baseName = path.basename(absDir);
+  const files: MigrationFile[] = readdirSync(absDir)
+    .filter((f) => f.toLowerCase().endsWith(".sql"))
+    .sort()
+    .map((f) => ({
+      rel: path.posix.join(baseName, f),
+      content: readFileSync(path.join(absDir, f), "utf8"),
+    }));
+  return runRlsCheckFromFiles(files, options);
 }

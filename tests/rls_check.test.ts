@@ -5,8 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadRlsConfig } from "../src/config.js";
-import { formatSarifReport, formatTextReport } from "../src/diagnostics.js";
-import { runRlsCheck } from "../src/prober.js";
+import { diffContracts } from "../src/contract.js";
+import { formatMarkdownReport, formatSarifReport, formatTextReport } from "../src/diagnostics.js";
+import { runRlsCheck, runRlsCheckFromFiles, stripPgCommentsAndStrings } from "../src/prober.js";
 
 test("detects RLS-001..RLS-006 on vulnerable Supabase migration with pg_net/pg_cron/publications", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "rls-vuln-"));
@@ -70,6 +71,7 @@ CREATE POLICY ord_del ON public.orders FOR DELETE TO authenticated USING (user_i
     assert.match(text, /ERROR\[RLS-005\]/);
     const sarif = JSON.parse(formatSarifReport(report));
     assert.equal(sarif.version, "2.1.0");
+    assert.equal(sarif.runs[0].tool.driver.version, "0.3.0");
     assert.ok(sarif.runs[0].results.length >= 6);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -97,6 +99,7 @@ LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$ SELECT 'ok'; $$;
+REVOKE EXECUTE ON FUNCTION public.safe_rpc() FROM PUBLIC, anon, authenticated;
 
 CREATE TABLE public.public_posts (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -150,6 +153,169 @@ CREATE POLICY proj_del ON public.projects FOR DELETE TO authenticated
     execFileSync(process.execPath, [cliPath, "init", "--dir", tmp], { encoding: "utf8" });
     const hookCfg = JSON.parse(readFileSync(path.join(tmp, ".claude", "settings.json"), "utf8"));
     assert.ok(JSON.stringify(hookCfg).includes("rls-check"));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("detects RLS-007 (views/matviews/nested outer view), RLS-008 (comment bypass & trigger exclusion), and RLS-010 (user_metadata)", async () => {
+  // Verify linear lexer handles nested comments, E'...', and dollar quotes
+  const stripped = stripPgCommentsAndStrings("SELECT /* outer /* inner */ auth.uid() */ E'it\\'s auth.uid()' || $q$auth.uid()$q$ -- auth.uid()\n FROM x;");
+  assert.ok(!stripped.includes("auth.uid"), `expected auth.uid stripped, got: ${stripped}`);
+
+  const report = await runRlsCheckFromFiles(
+    [
+      {
+        rel: "migrations/0001_v030.sql",
+        content: `
+CREATE TABLE public.accounts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  secret text NOT NULL
+);
+ALTER TABLE public.accounts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY acc_sel ON public.accounts FOR SELECT TO authenticated USING (user_id = auth.uid());
+CREATE POLICY acc_ins_bad ON public.accounts FOR INSERT TO authenticated WITH CHECK ((auth.jwt() -> 'user_metadata' ->> 'role') = 'admin');
+
+-- Safe inner view with security_invoker = on
+CREATE VIEW public.accounts_inner WITH (security_invoker = on) AS SELECT id, user_id FROM public.accounts;
+
+-- Unsafe outer view wrapping safe inner view (runs as outer owner!)
+CREATE VIEW public.accounts_outer AS SELECT id, user_id FROM public.accounts_inner;
+
+-- Intentionally public view allowed via anon_allowed
+CREATE VIEW public.public_stats AS SELECT count(*) AS cnt FROM public.accounts;
+
+-- Exposed materialized view (RLS unsupported)
+CREATE MATERIALIZED VIEW public.accounts_mv AS SELECT id, secret FROM public.accounts;
+
+-- Comment bypass must NOT suppress RLS-008
+CREATE OR REPLACE FUNCTION public.comment_bypass_rpc()
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  -- auth.uid()
+  RETURN 'leaked';
+END;
+$$;
+
+-- Trigger function returning trigger must be excluded from RLS-008
+CREATE OR REPLACE FUNCTION public.audit_trigger()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  RETURN NEW;
+END;
+$$;
+
+-- Table joining auth.users.raw_user_meta_data for live RLS-010 probe
+CREATE TABLE public.docs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  title text NOT NULL
+);
+ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON public.docs FOR SELECT TO authenticated
+  USING (
+    user_id = auth.uid()
+    OR EXISTS (SELECT 1 FROM auth.users u WHERE u.id = auth.uid() AND u.raw_user_meta_data->>'role' = 'admin')
+  );
+`,
+      },
+    ],
+    { anonAllowedTables: ["public_stats"] }
+  );
+
+  const byRule = (id: string) => report.findings.filter((f) => f.ruleId === id);
+
+  // RLS-007: accounts_outer + accounts_mv flagged; accounts_inner + public_stats clean
+  const r007 = byRule("RLS-007").map((f) => f.table);
+  assert.ok(r007.includes("public.accounts_outer"), `expected accounts_outer in ${r007}`);
+  assert.ok(r007.includes("public.accounts_mv"), `expected accounts_mv in ${r007}`);
+  assert.ok(!r007.includes("public.accounts_inner"), `did not expect accounts_inner in ${r007}`);
+  assert.ok(!r007.includes("public.public_stats"), `did not expect public_stats in ${r007}`);
+
+  // RLS-008: comment_bypass_rpc flagged; audit_trigger excluded
+  const r008 = byRule("RLS-008").map((f) => f.table);
+  assert.ok(r008.some((t) => t.includes("comment_bypass_rpc")), `expected comment_bypass_rpc in ${r008}`);
+  assert.ok(!r008.some((t) => t.includes("audit_trigger")), `did not expect audit_trigger in ${r008}`);
+
+  // RLS-010: caught on both accounts (INSERT static) and docs (auth.users join)
+  const r010 = byRule("RLS-010").map((f) => f.table);
+  assert.ok(r010.includes("public.accounts"), `expected public.accounts in ${r010}`);
+  assert.ok(r010.includes("public.docs"), `expected public.docs in ${r010}`);
+
+  // Contract derived positive own_row for accounts.authenticated.select
+  assert.equal(report.contract.tables["public.accounts"].authenticated.select, "own_row");
+  assert.equal(report.contract.tables["public.accounts"].state, "probed");
+
+  // Markdown formatting escapes cleanly
+  const md = formatMarkdownReport(report);
+  assert.match(md, /\| Severity \| Rule \|/);
+
+  // Path traversal rejected inside runRlsCheckFromFiles
+  await assert.rejects(
+    () => runRlsCheckFromFiles([{ rel: "../evil.sql", content: "SELECT 1;" }]),
+    /traversal rejected/i
+  );
+});
+
+test("contract diff detects widenings, handles tightening, and --write refuses without --accept-existing", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "rls-contract-"));
+  try {
+    const migDir = path.join(tmp, "supabase", "migrations");
+    mkdirSync(migDir, { recursive: true });
+    writeFileSync(
+      path.join(migDir, "0001_base.sql"),
+      `
+CREATE TABLE public.items (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  name text NOT NULL
+);
+ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;
+CREATE POLICY items_all ON public.items FOR ALL USING (true) WITH CHECK (true);
+`,
+      "utf8"
+    );
+
+    const cliPath = path.resolve("dist/src/cli.js");
+    const contractPath = path.join(tmp, "rls.contract.json");
+
+    // Must refuse to write dirty contract without --accept-existing
+    assert.throws(() => {
+      execFileSync(process.execPath, [cliPath, "contract", migDir, "--write", contractPath], { encoding: "utf8", stdio: "pipe" });
+    });
+
+    // Succeeds with --accept-existing and persists acceptedFindings
+    execFileSync(process.execPath, [cliPath, "contract", migDir, "--write", contractPath, "--accept-existing"], {
+      encoding: "utf8",
+    });
+    const saved = JSON.parse(readFileSync(contractPath, "utf8"));
+    assert.ok(Array.isArray(saved.acceptedFindings) && saved.acceptedFindings.length > 0);
+
+    // diff passes on PR with the exact same accepted baseline
+    const diffOut = execFileSync(process.execPath, [cliPath, "diff", migDir, "--base", contractPath, "--format", "markdown"], {
+      encoding: "utf8",
+    });
+    assert.match(diffOut, /rls-check passed/i);
+
+    // Unit-check diffContracts tightening vs widening
+    const tightened = structuredClone(saved);
+    tightened.tables["public.items"].anon.select = "deny";
+    const tDrifts = diffContracts(saved, tightened);
+    assert.ok(tDrifts.some((d) => d.kind === "tightening"));
+
+    const widened = structuredClone(saved);
+    widened.tables["public.items"].rlsEnabled = false;
+    const wDrifts = diffContracts(saved, widened);
+    assert.ok(wDrifts.some((d) => d.kind === "widening"));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

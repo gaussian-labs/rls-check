@@ -1,11 +1,31 @@
+import type { ContractDrift } from "./contract.js";
 import type { ProbeReport } from "./prober.js";
 
-export function formatTextReport(report: ProbeReport): string {
+function escapeMd(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/`/g, "\\`")
+    .replace(/\|/g, "\\|")
+    .replace(/\r?\n/g, " ");
+}
+
+export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = []): string {
   const lines: string[] = [];
 
   if (report.warnings.length > 0) {
     for (const w of report.warnings) {
       lines.push(`WARN: ${w}`);
+    }
+    lines.push("");
+  }
+
+  if (drifts.length > 0) {
+    lines.push("Contract diff:");
+    for (const d of drifts) {
+      const tag = d.kind === "widening" ? "WIDENING" : d.kind === "tightening" ? "TIGHTENING" : "INFO";
+      lines.push(`  [${tag}] ${d.message}`);
     }
     lines.push("");
   }
@@ -31,6 +51,50 @@ export function formatTextReport(report: ProbeReport): string {
   return lines.join("\n");
 }
 
+export function formatMarkdownReport(report: ProbeReport, drifts: ContractDrift[] = []): string {
+  const lines: string[] = [];
+  const widenings = drifts.filter((d) => d.kind === "widening");
+
+  if (report.findings.length === 0 && widenings.length === 0) {
+    lines.push(
+      `### rls-check passed (${report.tablesChecked} table(s), ${report.probesRun} probes in ${report.elapsedMs}ms)`
+    );
+    if (drifts.length > 0) {
+      lines.push("");
+      lines.push("Contract updates:");
+      for (const d of drifts) {
+        lines.push(`- **${escapeMd(d.kind.toUpperCase())}** ${escapeMd(d.message)}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  lines.push(
+    `### rls-check found ${report.findings.length} issue(s) and ${widenings.length} contract widening(s)`
+  );
+  lines.push("");
+
+  if (widenings.length > 0) {
+    lines.push("#### Contract widenings");
+    for (const d of widenings) {
+      lines.push(`- **WIDENING** ${escapeMd(d.message)}`);
+    }
+    lines.push("");
+  }
+
+  if (report.findings.length > 0) {
+    lines.push("| Severity | Rule | Target | Location | Fix |");
+    lines.push("| :--- | :--- | :--- | :--- | :--- |");
+    for (const f of report.findings) {
+      lines.push(
+        `| ${escapeMd(f.severity)} | \`${escapeMd(f.ruleId)}\` | \`${escapeMd(f.table)}\` | \`${escapeMd(f.file)}:${f.line}\` | ${escapeMd(f.help)} |`
+      );
+    }
+  }
+
+  return lines.join("\n");
+}
+
 export function formatSarifReport(report: ProbeReport): string {
   const sarif = {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
@@ -40,7 +104,7 @@ export function formatSarifReport(report: ProbeReport): string {
         tool: {
           driver: {
             name: "rls-check",
-            version: "0.1.0",
+            version: "0.3.0",
             informationUri: "https://github.com/gaussian-labs/rls-check",
           },
         },
