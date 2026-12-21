@@ -149,6 +149,8 @@ CREATE TABLE IF NOT EXISTS storage.buckets (
   id text PRIMARY KEY,
   name text NOT NULL,
   public boolean DEFAULT false,
+  file_size_limit bigint,
+  allowed_mime_types text[],
   created_at timestamptz DEFAULT now()
 );
 
@@ -197,7 +199,7 @@ GRANT EXECUTE ON FUNCTION storage.extension(text) TO anon, authenticated, servic
 `;
 
 const UNSUPPORTED_EXT_RE =
-  /CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting)["']?[^;]*;/gi;
+  /CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting|pgjwt)["']?[^;]*;/gi;
 
 const PUBLICATION_RE =
   /(?:CREATE|ALTER|DROP)\s+PUBLICATION\s+[^;]*;/gi;
@@ -234,6 +236,7 @@ export function preprocessMigrationSQL(rawSql: string): { sql: string; warnings:
 
   sql = sql.replace(/CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+/gi, "CREATE $1INDEX ");
   sql = sql.replace(/DROP\s+INDEX\s+CONCURRENTLY\s+/gi, "DROP INDEX ");
+  sql = sql.replace(/(CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?)pgvector(["']?)/gi, "$1vector$2");
 
   return { sql, warnings };
 }
