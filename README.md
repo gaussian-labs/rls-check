@@ -18,24 +18,24 @@ Replays your `supabase/migrations/*.sql` ephemerally in memory (zero Docker, zer
 
 ```bash
 # Run against ./supabase/migrations
-npx rls-check
+npx rls-check-cli
 
 # Output clean PR-ready Markdown
-npx rls-check --format markdown
+npx rls-check-cli --format markdown
 
 # Derive an Argus-style access contract (auto-generated, sorted, committed to git)
-npx rls-check contract --write
+npx rls-check-cli contract --write
 # If existing debt exists, explicitly acknowledge it:
-npx rls-check contract --write --accept-existing
+npx rls-check-cli contract --write --accept-existing
 
 # Fail CI only on privilege widenings or new unaccepted CRITICAL/HIGH findings
-npx rls-check diff --base rls.contract.json --format markdown
+npx rls-check-cli diff --base rls.contract.json --format markdown
 
 # Install Claude Code PostToolUse hook (auto-runs on SQL edits)
-npx rls-check init
+npx rls-check-cli init
 
 # Emit OASIS SARIF v2.1.0 for GitHub Code Scanning
-npx rls-check --format sarif > rls.sarif
+npx rls-check-cli --format sarif > rls.sarif
 ```
 
 ## Optional `rls.toml`
