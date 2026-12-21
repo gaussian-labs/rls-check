@@ -409,6 +409,26 @@ fail_on = "critical"
   ]);
   assert.equal(bucketReport.findings.length, 0);
 
+  // Lazy-loaded vector(3) auto-enables even without explicit CREATE EXTENSION vector;
+  const vecReport = await runRlsCheckFromFiles([
+    {
+      rel: "migrations/0001_vec.sql",
+      content: `
+CREATE TABLE public.embeddings (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  vec vector(3) NOT NULL
+);
+ALTER TABLE public.embeddings ENABLE ROW LEVEL SECURITY;
+CREATE POLICY emb_sel ON public.embeddings FOR SELECT TO authenticated USING (user_id = auth.uid());
+CREATE POLICY emb_ins ON public.embeddings FOR INSERT TO authenticated WITH CHECK (user_id = auth.uid());
+CREATE POLICY emb_upd ON public.embeddings FOR UPDATE TO authenticated USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY emb_del ON public.embeddings FOR DELETE TO authenticated USING (user_id = auth.uid());
+`,
+    },
+  ]);
+  assert.deepEqual(vecReport.findings, []);
+
   // diffContracts catches new authenticated allow, new RPC missing search_path, and unprobed -> true escalation
   const emptyBase = { version: 1 as const, tables: {}, views: {}, rpcs: {} };
   const cur = {

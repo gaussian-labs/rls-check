@@ -401,24 +401,30 @@ export async function runRlsCheckFromFiles(
   const contractViews: Record<string, ViewContract> = {};
   const contractRpcs: Record<string, RpcContract> = {};
 
-  const db = new PGlite({
-    extensions: {
-      btree_gist,
-      citext,
-      hstore,
-      ltree,
-      pg_trgm,
-      pgcrypto,
-      unaccent,
-      uuid_ossp,
-      vector,
-    },
-  });
+  // Lazy-load optional heavy PGlite WASM contrib extensions only when referenced in SQL
+  const allSql = sqlFiles.map((f) => f.content).join("\n");
+  const extensions: Record<string, unknown> = {
+    pgcrypto,
+    uuid_ossp,
+  };
+  if (/\bbtree_gist\b/i.test(allSql)) extensions.btree_gist = btree_gist;
+  if (/\bcitext\b/i.test(allSql)) extensions.citext = citext;
+  if (/\bhstore\b/i.test(allSql)) extensions.hstore = hstore;
+  if (/\bltree\b/i.test(allSql)) extensions.ltree = ltree;
+  if (/\bpg_trgm\b|\bgin_trgm_ops\b|\bgist_trgm_ops\b/i.test(allSql)) extensions.pg_trgm = pg_trgm;
+  if (/\bunaccent\b/i.test(allSql)) extensions.unaccent = unaccent;
+  const needsVector = /\bpgvector\b|\bvector\s*\(|\bextensions\.vector\b/i.test(allSql);
+  if (needsVector) extensions.vector = vector;
+
+  const db = new PGlite({ extensions: extensions as never });
   let probesRun = 0;
 
   try {
     await db.exec(STATEMENT_TIMEOUT_SQL);
     await db.exec(SUPABASE_BOOTSTRAP_SQL);
+    if (needsVector) {
+      await db.exec("CREATE EXTENSION IF NOT EXISTS vector;");
+    }
     await db.query(
       `INSERT INTO auth.users (id, email, raw_app_meta_data) VALUES ($1, 'user_a@example.com', $2::jsonb), ($3, 'user_b@example.com', $4::jsonb);`,
       [USER_A_ID, JSON.stringify({ org_id: ORG_A_ID }), USER_B_ID, JSON.stringify({ org_id: ORG_B_ID })]
