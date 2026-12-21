@@ -174,9 +174,19 @@ export function stripPgCommentsAndStrings(src: string): string {
   return out.join("");
 }
 
+function quoteIdent(id: string): string {
+  return `"${id.replace(/"/g, '""')}"`;
+}
+
 function hasCallerAuthGuard(prosrc: string): boolean {
   const cleaned = stripPgCommentsAndStrings(prosrc);
-  return /\bauth\.(?:uid|role|jwt)\s*\(|\bcurrent_setting\s*\(\s*|\brequest\.jwt\.claims\b/i.test(cleaned);
+  // Require auth.uid()/auth.role()/auth.jwt() to participate in a check/assignment (not bare PERFORM auth.uid();)
+  const hasAuthExpr =
+    /(?:=|<>|!=|\bIS\s+(?:NOT\s+)?NULL\b|\bIN\s*\(|\bIF\b|\bWHERE\b|\bWHEN\b|\bCASE\b|\bASSERT\b|\bCOALESCE\b)[\s\S]{0,80}\bauth\.(?:uid|role|jwt)\s*\(|\bauth\.(?:uid|role|jwt)\s*\([^)]*\)\s*(?:=|<>|!=|\bIS\s+(?:NOT\s+)?NULL\b|\bIN\s*\(|->|->>)/i.test(
+      cleaned
+    );
+  const hasJwtClaimSetting = /\brequest\.jwt\.claims?\b|\brequest\.jwt\.claim\./i.test(prosrc) && /current_setting\s*\(/i.test(cleaned);
+  return hasAuthExpr || hasJwtClaimSetting;
 }
 
 function normalizeMigrationRel(rel: string): string {
@@ -442,7 +452,7 @@ export async function runRlsCheckFromFiles(
       JOIN pg_namespace n ON n.oid = p.pronamespace
       WHERE n.nspname = 'public'
         AND p.prosecdef = true
-        AND p.prokind = 'f'
+        AND p.prokind IN ('f', 'p')
         AND p.prorettype NOT IN ('trigger'::regtype, 'event_trigger'::regtype)
       ORDER BY p.proname, args;
     `);
@@ -554,7 +564,7 @@ export async function runRlsCheckFromFiles(
         if (v.anon_sel) {
           probesRun++;
           const anonView = await execAsRole(db, "anon", { role: "anon" }, async () => {
-            const res = await db.query(`SELECT 1 FROM public."${v.relname}" LIMIT 1;`);
+            const res = await db.query(`SELECT 1 FROM public.${quoteIdent(v.relname)} LIMIT 1;`);
             return res.rows.length;
           });
           if (anonView.ok && anonView.value > 0) {
@@ -565,7 +575,7 @@ export async function runRlsCheckFromFiles(
         if (severity !== "CRITICAL" && v.auth_sel) {
           probesRun++;
           const authView = await execAsRole(db, "authenticated", claimsA, async () => {
-            const res = await db.query(`SELECT 1 FROM public."${v.relname}" LIMIT 1;`);
+            const res = await db.query(`SELECT 1 FROM public.${quoteIdent(v.relname)} LIMIT 1;`);
             return res.rows.length;
           });
           if (authView.ok && authView.value > 0) {
@@ -636,12 +646,26 @@ export async function runRlsCheckFromFiles(
       enumMap.set(k, list);
     }
 
-    // 5. Introspect public base tables + RLS status
-    const tablesRes = await db.query<{ relname: string; relrowsecurity: boolean }>(`
-      SELECT c.relname, c.relrowsecurity
+    // 5. Introspect public base tables + RLS status + actual privileges
+    const tablesRes = await db.query<{
+      relname: string;
+      relrowsecurity: boolean;
+      anon_sel: boolean;
+      auth_sel: boolean;
+      auth_ins: boolean;
+      auth_upd: boolean;
+      auth_del: boolean;
+    }>(`
+      SELECT c.relname,
+             c.relrowsecurity,
+             has_table_privilege('anon', c.oid, 'SELECT') AS anon_sel,
+             has_table_privilege('authenticated', c.oid, 'SELECT') AS auth_sel,
+             has_table_privilege('authenticated', c.oid, 'INSERT') AS auth_ins,
+             has_table_privilege('authenticated', c.oid, 'UPDATE') AS auth_upd,
+             has_table_privilege('authenticated', c.oid, 'DELETE') AS auth_del
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'public' AND c.relkind = 'r'
+      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
       ORDER BY c.relname;
     `);
 
@@ -653,25 +677,28 @@ export async function runRlsCheckFromFiles(
       const tblKey = `public.${row.relname}`;
       if (!row.relrowsecurity) {
         const loc = tableLocs.get(row.relname.toLowerCase()) || { file: sqlFiles[0]?.rel || "migrations", line: 1 };
-        findings.push({
-          ruleId: "RLS-001",
-          severity: "CRITICAL",
-          table: tblKey,
-          file: loc.file,
-          line: loc.line,
-          title: `Row-Level Security is DISABLED on table \`${tblKey}\``,
-          counterexample: "Any `anon` or `authenticated` caller can read, update, and delete all rows.",
-          help: `Run \`ALTER TABLE ${tblKey} ENABLE ROW LEVEL SECURITY;\` and add explicit policies.`,
-        });
+        const anyExposed = row.anon_sel || row.auth_sel || row.auth_ins || row.auth_upd || row.auth_del;
+        if (anyExposed) {
+          findings.push({
+            ruleId: "RLS-001",
+            severity: "CRITICAL",
+            table: tblKey,
+            file: loc.file,
+            line: loc.line,
+            title: `Row-Level Security is DISABLED on table \`${tblKey}\``,
+            counterexample: "Any `anon` or `authenticated` caller with table grants can read, update, or delete all rows.",
+            help: `Run \`ALTER TABLE ${tblKey} ENABLE ROW LEVEL SECURITY;\` and add explicit policies.`,
+          });
+        }
         contractTables[tblKey] = {
           rlsEnabled: false,
           state: "unprobed",
-          anon: { select: "allow" },
+          anon: { select: row.anon_sel ? "allow" : "deny" },
           authenticated: {
-            select: "allow",
-            insert: "allow",
-            update: "allow",
-            delete: "allow",
+            select: row.auth_sel ? "allow" : "deny",
+            insert: row.auth_ins ? "allow" : "deny",
+            update: row.auth_upd ? "allow" : "deny",
+            delete: row.auth_del ? "allow" : "deny",
             userMetadataEscalation: userMetaStaticFound.has(row.relname.toLowerCase()) ? true : "unprobed",
           },
         };
@@ -769,13 +796,13 @@ export async function runRlsCheckFromFiles(
 
       const insertSeed = async (r: { names: string[]; vals: unknown[] }): Promise<string> => {
         if (r.names.length === 0) {
-          const res = await db.query<{ id?: unknown }>(`INSERT INTO public."${t}" DEFAULT VALUES RETURNING *;`);
+          const res = await db.query<{ id?: unknown }>(`INSERT INTO public.${quoteIdent(t)} DEFAULT VALUES RETURNING *;`);
           return String(res.rows[0]?.id ?? "");
         }
         const ph = r.names.map((_, i) => `$${i + 1}`).join(", ");
-        const colSql = r.names.map((n) => `"${n}"`).join(", ");
+        const colSql = r.names.map((n) => quoteIdent(n)).join(", ");
         const res = await db.query<{ id?: unknown }>(
-          `INSERT INTO public."${t}" (${colSql}) VALUES (${ph}) RETURNING *;`,
+          `INSERT INTO public.${quoteIdent(t)} (${colSql}) VALUES (${ph}) RETURNING *;`,
           r.vals
         );
         return String(res.rows[0]?.id ?? r.vals[0] ?? "");
@@ -849,7 +876,7 @@ export async function runRlsCheckFromFiles(
       // Probe 1: anon SELECT
       probesRun++;
       const anonSel = await execAsRole(db, "anon", { role: "anon" }, async () => {
-        const res = await db.query(`SELECT * FROM public."${t}" LIMIT 1;`);
+        const res = await db.query(`SELECT * FROM public.${quoteIdent(t)} LIMIT 1;`);
         return res.rows.length;
       });
       if (anonSel.ok && anonSel.value > 0) {
@@ -872,8 +899,8 @@ export async function runRlsCheckFromFiles(
       if (pkCol && pks.b) {
         probesRun++;
         const selMatrix = await execAsRole(db, "authenticated", claimsA, async () => {
-          const other = await db.query(`SELECT 1 FROM public."${t}" WHERE "${pkCol}" = $1;`, [targetKeyB]);
-          const own = await db.query(`SELECT 1 FROM public."${t}" WHERE "${pkCol}" = $1;`, [targetKeyA]);
+          const other = await db.query(`SELECT 1 FROM public.${quoteIdent(t)} WHERE ${quoteIdent(pkCol)} = $1;`, [targetKeyB]);
+          const own = await db.query(`SELECT 1 FROM public.${quoteIdent(t)} WHERE ${quoteIdent(pkCol)} = $1;`, [targetKeyA]);
           return { other: other.rows.length, own: own.rows.length };
         });
         if (selMatrix.ok) {
@@ -895,37 +922,35 @@ export async function runRlsCheckFromFiles(
             authSelectLevel = selMatrix.value.own > 0 ? "own_row" : "deny";
 
             // Live RLS-010 spoof probe (owner updates auth.users.raw_user_meta_data BEFORE dropping role)
-            if (!isAnonAllowed) {
-              probesRun++;
-              const spoofRes = await execAsRole(
-                db,
-                "authenticated",
-                claimsSpoofed,
-                async () => {
-                  const res = await db.query(`SELECT 1 FROM public."${t}" WHERE "${pkCol}" = $1;`, [targetKeyB]);
-                  return res.rows.length;
-                },
-                async () => {
-                  await db.query(
-                    `UPDATE auth.users SET raw_user_meta_data = $1::jsonb WHERE id = $2;`,
-                    [JSON.stringify(spoofMeta), USER_A_ID]
-                  );
-                }
-              );
-              if (spoofRes.ok && spoofRes.value > 0) {
-                userMetaEsc = true;
-                if (!staticUserMeta) {
-                  findings.push({
-                    ruleId: "RLS-010",
-                    severity: "CRITICAL",
-                    table: tblKey,
-                    file: loc.file,
-                    line: loc.line,
-                    title: `Privilege escalation via spoofed \`user_metadata\` on \`${tblKey}\``,
-                    counterexample: `\`user_a\` spoofed self-editable \`user_metadata\` (\`role: admin\`, \`org_id: ${ORG_B_ID}\`) and read \`user_b\`'s row.`,
-                    help: `Replace \`user_metadata\` / \`raw_user_meta_data\` with server-controlled \`app_metadata\` in RLS policies on \`${tblKey}\`.`,
-                  });
-                }
+            probesRun++;
+            const spoofRes = await execAsRole(
+              db,
+              "authenticated",
+              claimsSpoofed,
+              async () => {
+                const res = await db.query(`SELECT 1 FROM public.${quoteIdent(t)} WHERE ${quoteIdent(pkCol)} = $1;`, [targetKeyB]);
+                return res.rows.length;
+              },
+              async () => {
+                await db.query(
+                  `UPDATE auth.users SET raw_user_meta_data = $1::jsonb WHERE id = $2;`,
+                  [JSON.stringify(spoofMeta), USER_A_ID]
+                );
+              }
+            );
+            if (spoofRes.ok && spoofRes.value > 0) {
+              userMetaEsc = true;
+              if (!staticUserMeta) {
+                findings.push({
+                  ruleId: "RLS-010",
+                  severity: "CRITICAL",
+                  table: tblKey,
+                  file: loc.file,
+                  line: loc.line,
+                  title: `Privilege escalation via spoofed \`user_metadata\` on \`${tblKey}\``,
+                  counterexample: `\`user_a\` spoofed self-editable \`user_metadata\` (\`role: admin\`, \`org_id: ${ORG_B_ID}\`) and read \`user_b\`'s row.`,
+                  help: `Replace \`user_metadata\` / \`raw_user_meta_data\` with server-controlled \`app_metadata\` in RLS policies on \`${tblKey}\`.`,
+                });
               }
             }
           }
@@ -939,17 +964,17 @@ export async function runRlsCheckFromFiles(
         const ownOwnerVal = isOrgCol(ownerCol) ? ORG_A_ID : USER_A_ID;
         const crossUpd = await execAsRole(db, "authenticated", claimsA, async () => {
           const resB = await db.query(
-            `UPDATE public."${t}" SET "${ownerCol}" = $1 WHERE "${pkCol}" = $2 RETURNING 1;`,
+            `UPDATE public.${quoteIdent(t)} SET ${quoteIdent(ownerCol)} = $1 WHERE ${quoteIdent(pkCol)} = $2 RETURNING 1;`,
             [targetOwnerVal, targetKeyB]
           );
           if (resB.rows.length > 0) return "updated_other_tenant";
           const resSmuggle = await db.query(
-            `UPDATE public."${t}" SET "${ownerCol}" = $1 WHERE "${pkCol}" = $2 RETURNING 1;`,
+            `UPDATE public.${quoteIdent(t)} SET ${quoteIdent(ownerCol)} = $1 WHERE ${quoteIdent(pkCol)} = $2 RETURNING 1;`,
             [targetOwnerVal, targetKeyA]
           );
           if (resSmuggle.rows.length > 0) return "missing_with_check";
           const resOwn = await db.query(
-            `UPDATE public."${t}" SET "${ownerCol}" = $1 WHERE "${pkCol}" = $2 RETURNING 1;`,
+            `UPDATE public.${quoteIdent(t)} SET ${quoteIdent(ownerCol)} = $1 WHERE ${quoteIdent(pkCol)} = $2 RETURNING 1;`,
             [ownOwnerVal, targetKeyA]
           );
           return resOwn.rows.length > 0 ? "own_row" : "blocked";
@@ -986,16 +1011,16 @@ export async function runRlsCheckFromFiles(
         const crossIns = await execAsRole(db, "authenticated", claimsA, async () => {
           try {
             const ph = spoofRow.names.map((_, i) => `$${i + 1}`).join(", ");
-            const colSql = spoofRow.names.map((n) => `"${n}"`).join(", ");
-            await db.query(`INSERT INTO public."${t}" (${colSql}) VALUES (${ph});`, spoofRow.vals);
+            const colSql = spoofRow.names.map((n) => quoteIdent(n)).join(", ");
+            await db.query(`INSERT INTO public.${quoteIdent(t)} (${colSql}) VALUES (${ph});`, spoofRow.vals);
             return "allow";
           } catch {
             // blocked
           }
           try {
             const ph = ownRow.names.map((_, i) => `$${i + 1}`).join(", ");
-            const colSql = ownRow.names.map((n) => `"${n}"`).join(", ");
-            await db.query(`INSERT INTO public."${t}" (${colSql}) VALUES (${ph});`, ownRow.vals);
+            const colSql = ownRow.names.map((n) => quoteIdent(n)).join(", ");
+            await db.query(`INSERT INTO public.${quoteIdent(t)} (${colSql}) VALUES (${ph});`, ownRow.vals);
             return "own_row";
           } catch {
             return "deny";
@@ -1018,14 +1043,14 @@ export async function runRlsCheckFromFiles(
         }
 
         const crossDel = await execAsRole(db, "authenticated", claimsA, async () => {
-          const delB = await db.query(`DELETE FROM public."${t}" WHERE "${pkCol}" = $1 RETURNING 1;`, [targetKeyB]);
+          const delB = await db.query(`DELETE FROM public.${quoteIdent(t)} WHERE ${quoteIdent(pkCol)} = $1 RETURNING 1;`, [targetKeyB]);
           if (delB.rows.length > 0) return "allow";
-          const delA = await db.query(`DELETE FROM public."${t}" WHERE "${pkCol}" = $1 RETURNING 1;`, [targetKeyA]);
+          const delA = await db.query(`DELETE FROM public.${quoteIdent(t)} WHERE ${quoteIdent(pkCol)} = $1 RETURNING 1;`, [targetKeyA]);
           return delA.rows.length > 0 ? "own_row" : "deny";
         });
         if (crossDel.ok) {
           authDeleteLevel = crossDel.value;
-          if (crossDel.value === "allow" && crossIns.ok && crossIns.value !== "allow") {
+          if (crossDel.value === "allow") {
             findings.push({
               ruleId: "RLS-006",
               severity: "CRITICAL",

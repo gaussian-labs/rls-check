@@ -142,24 +142,49 @@ export function diffContracts(base: AccessContract, current: AccessContract): Co
           to: "false",
           message: `New table ${name} created with RLS DISABLED`,
         });
-      } else if (cur.anon.select === "allow") {
-        drifts.push({
-          kind: "widening",
-          subject: name,
-          field: "anon.select",
-          from: "missing",
-          to: "allow",
-          message: `New table ${name} grants anon SELECT`,
-        });
       } else {
-        drifts.push({
-          kind: "info",
-          subject: name,
-          field: "table",
-          from: "missing",
-          to: cur.state,
-          message: `New table ${name} added (${cur.state})`,
-        });
+        if (cur.anon.select === "allow") {
+          drifts.push({
+            kind: "widening",
+            subject: name,
+            field: "anon.select",
+            from: "missing",
+            to: "allow",
+            message: `New table ${name} grants anon SELECT`,
+          });
+        }
+        for (const op of ["select", "insert", "update", "delete"] as const) {
+          if (cur.authenticated[op] === "allow") {
+            drifts.push({
+              kind: "widening",
+              subject: name,
+              field: `authenticated.${op}`,
+              from: "missing",
+              to: "allow",
+              message: `New table ${name} allows cross-tenant authenticated ${op.toUpperCase()}`,
+            });
+          }
+        }
+        if (cur.authenticated.userMetadataEscalation === true) {
+          drifts.push({
+            kind: "widening",
+            subject: name,
+            field: "authenticated.userMetadataEscalation",
+            from: "missing",
+            to: "true",
+            message: `New table ${name} trusts self-editable user_metadata`,
+          });
+        }
+        if (!drifts.some((d) => d.subject === name)) {
+          drifts.push({
+            kind: "info",
+            subject: name,
+            field: "table",
+            from: "missing",
+            to: cur.state,
+            message: `New table ${name} added (${cur.state})`,
+          });
+        }
       }
       continue;
     }
@@ -191,12 +216,15 @@ export function diffContracts(base: AccessContract, current: AccessContract): Co
     compareAccess(drifts, name, "authenticated.delete", prev.authenticated.delete, cur.authenticated.delete);
 
     if (prev.authenticated.userMetadataEscalation !== cur.authenticated.userMetadataEscalation) {
-      if (prev.authenticated.userMetadataEscalation === false && cur.authenticated.userMetadataEscalation === true) {
+      if (
+        (prev.authenticated.userMetadataEscalation === false || prev.authenticated.userMetadataEscalation === "unprobed") &&
+        cur.authenticated.userMetadataEscalation === true
+      ) {
         drifts.push({
           kind: "widening",
           subject: name,
           field: "authenticated.userMetadataEscalation",
-          from: "false",
+          from: String(prev.authenticated.userMetadataEscalation),
           to: "true",
           message: `${name}: user_metadata JWT escalation became reachable`,
         });
@@ -291,6 +319,16 @@ export function diffContracts(base: AccessContract, current: AccessContract): Co
           from: "missing",
           to: "unguarded",
           message: `New SECURITY DEFINER RPC ${name} is callable without an auth.uid() guard`,
+        });
+      }
+      if (cur.securityDefiner && !cur.hasSearchPath) {
+        drifts.push({
+          kind: "widening",
+          subject: name,
+          field: "hasSearchPath",
+          from: "missing",
+          to: "false",
+          message: `New SECURITY DEFINER RPC ${name} lacks SET search_path`,
         });
       }
       continue;

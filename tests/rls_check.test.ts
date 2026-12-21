@@ -4,10 +4,11 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { loadRlsConfig } from "../src/config.js";
+import { loadRlsConfig, parseRlsToml } from "../src/config.js";
 import { diffContracts } from "../src/contract.js";
 import { formatMarkdownReport, formatSarifReport, formatTextReport } from "../src/diagnostics.js";
 import { runRlsCheck, runRlsCheckFromFiles, stripPgCommentsAndStrings } from "../src/prober.js";
+import { preprocessMigrationSQL } from "../src/stubber.js";
 
 test("detects RLS-001..RLS-006 on vulnerable Supabase migration with pg_net/pg_cron/publications", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "rls-vuln-"));
@@ -319,4 +320,125 @@ CREATE POLICY items_all ON public.items FOR ALL USING (true) WITH CHECK (true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("regression: RLS-006 reports both INSERT and DELETE independently, quoted identifiers work, and RLS-008 rejects bare PERFORM/TimeZone", async () => {
+  const report = await runRlsCheckFromFiles([
+    {
+      rel: "migrations/0001_audit.sql",
+      content: `
+CREATE TABLE public."weird""name" (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  note text NOT NULL
+);
+ALTER TABLE public."weird""name" ENABLE ROW LEVEL SECURITY;
+CREATE POLICY bad_all ON public."weird""name" FOR ALL USING (true) WITH CHECK (true);
+
+-- Bare PERFORM auth.uid() must NOT suppress RLS-008
+CREATE OR REPLACE FUNCTION public.fake_guard_perform()
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+  PERFORM auth.uid();
+  RETURN 'secret';
+END;
+$$;
+
+-- Unrelated current_setting('TimeZone') must NOT suppress RLS-008
+CREATE OR REPLACE FUNCTION public.fake_guard_tz()
+RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+  SELECT current_setting('TimeZone');
+$$;
+
+-- Table with RLS disabled AND all privileges revoked should not report RLS-001 CRITICAL
+CREATE TABLE public.internal_only (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  secret text NOT NULL
+);
+REVOKE ALL ON TABLE public.internal_only FROM PUBLIC, anon, authenticated;
+
+-- SECURITY DEFINER procedure without search_path
+CREATE PROCEDURE public.unsafe_proc()
+LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN
+  NULL;
+END;
+$$;
+`,
+    },
+  ]);
+
+  const r006 = report.findings.filter((f) => f.ruleId === "RLS-006" && f.table.includes("weird"));
+  assert.ok(r006.some((f) => /INSERT/i.test(f.title)), "expected RLS-006 INSERT finding");
+  assert.ok(r006.some((f) => /DELETE/i.test(f.title)), "expected RLS-006 DELETE finding (must not be suppressed by INSERT)");
+
+  const r008 = report.findings.filter((f) => f.ruleId === "RLS-008").map((f) => f.table);
+  assert.ok(r008.some((t) => t.includes("fake_guard_perform")), `expected fake_guard_perform in ${r008}`);
+  assert.ok(r008.some((t) => t.includes("fake_guard_tz")), `expected fake_guard_tz in ${r008}`);
+  assert.ok(r008.some((t) => t.includes("unsafe_proc")), `expected unsafe_proc in ${r008}`);
+
+  assert.ok(!report.findings.some((f) => f.ruleId === "RLS-001" && f.table === "public.internal_only"));
+  assert.equal(report.contract.tables["public.internal_only"].anon.select, "deny");
+});
+
+test("unit: stubber handles balanced dollar-quoting, multi-line TOML, storage.buckets limits, and contract edge diffs", async () => {
+  const pre = preprocessMigrationSQL(
+    `SELECT cron.schedule('job', '* * * * *', $$DELETE FROM a; INSERT INTO b;$$);\nSELECT 'pgvector CREATE INDEX CONCURRENTLY' AS txt;\nCREATE EXTENSION IF NOT EXISTS pgjwt;\nCREATE EXTENSION IF NOT EXISTS pgvector;`
+  );
+  assert.ok(pre.warnings.some((w) => w.includes("cron.schedule")));
+  assert.ok(pre.warnings.some((w) => w.includes("pgjwt")));
+  assert.ok(pre.sql.includes("'pgvector CREATE INDEX CONCURRENTLY'"), "must not mutate string literals");
+  assert.ok(pre.sql.includes("CREATE EXTENSION IF NOT EXISTS vector"), "must alias pgvector extension");
+
+  const cfg = parseRlsToml(`
+anon_allowed = [
+  "public_posts", # trailing comment
+  "foo#bar",
+]
+fail_on = "critical"
+`);
+  assert.deepEqual(cfg.anonAllowed, ["public_posts", "foo#bar"]);
+  assert.equal(cfg.failOn, "critical");
+
+  // storage.buckets file_size_limit / allowed_mime_types replay cleanly
+  const bucketReport = await runRlsCheckFromFiles([
+    {
+      rel: "migrations/0001_buckets.sql",
+      content: `INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types) VALUES ('avatars', 'avatars', false, 5242880, ARRAY['image/png']);`,
+    },
+  ]);
+  assert.equal(bucketReport.findings.length, 0);
+
+  // diffContracts catches new authenticated allow, new RPC missing search_path, and unprobed -> true escalation
+  const emptyBase = { version: 1 as const, tables: {}, views: {}, rpcs: {} };
+  const cur = {
+    version: 1 as const,
+    tables: {
+      "public.t1": {
+        rlsEnabled: true,
+        state: "probed" as const,
+        anon: { select: "deny" as const },
+        authenticated: { select: "allow" as const, insert: "deny" as const, update: "deny" as const, delete: "deny" as const, userMetadataEscalation: true as boolean | "unprobed" },
+      },
+    },
+    views: {},
+    rpcs: {
+      "public.r1()": {
+        securityDefiner: true,
+        hasSearchPath: false,
+        anonExecutable: false,
+        authenticatedExecutable: true,
+        checksAuthUid: true,
+      },
+    },
+  };
+  const drifts = diffContracts(emptyBase, cur);
+  assert.ok(drifts.some((d) => d.kind === "widening" && d.field === "authenticated.select"));
+  assert.ok(drifts.some((d) => d.kind === "widening" && d.field === "authenticated.userMetadataEscalation"));
+  assert.ok(drifts.some((d) => d.kind === "widening" && d.field === "hasSearchPath"));
+
+  const unprobedBase = structuredClone(cur);
+  unprobedBase.tables["public.t1"].authenticated.userMetadataEscalation = "unprobed";
+  const escDrifts = diffContracts(unprobedBase, cur);
+  assert.ok(escDrifts.some((d) => d.kind === "widening" && d.field === "authenticated.userMetadataEscalation"));
 });

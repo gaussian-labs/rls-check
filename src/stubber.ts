@@ -198,45 +198,127 @@ GRANT EXECUTE ON FUNCTION storage.filename(text) TO anon, authenticated, service
 GRANT EXECUTE ON FUNCTION storage.extension(text) TO anon, authenticated, service_role;
 `;
 
-const UNSUPPORTED_EXT_RE =
-  /CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting|pgjwt)["']?[^;]*;/gi;
+/**
+ * Split SQL into top-level semicolon-terminated statements respecting
+ * single quotes, escape strings, comments, and balanced dollar-quoted bodies ($$...$$).
+ */
+function splitSqlStatements(rawSql: string): string[] {
+  const stmts: string[] = [];
+  let start = 0;
+  let i = 0;
+  const n = rawSql.length;
 
-const PUBLICATION_RE =
-  /(?:CREATE|ALTER|DROP)\s+PUBLICATION\s+[^;]*;/gi;
+  while (i < n) {
+    const ch = rawSql[i];
+    const next = i + 1 < n ? rawSql[i + 1] : "";
 
-const CRON_SCHEDULE_RE =
-  /(?:SELECT|PERFORM)\s+cron\.schedule\s*\([^;]*\)\s*;/gi;
+    if (ch === "-" && next === "-") {
+      while (i < n && rawSql[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (rawSql[i] === "/" && rawSql[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (rawSql[i] === "*" && rawSql[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    if ((ch === "E" || ch === "e") && next === "'") {
+      i += 2;
+      while (i < n) {
+        if (rawSql[i] === "\\") i += 2;
+        else if (rawSql[i] === "'" && rawSql[i + 1] === "'") i += 2;
+        else if (rawSql[i] === "'") {
+          i++;
+          break;
+        } else i++;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < n) {
+        if (rawSql[i] === "'" && rawSql[i + 1] === "'") i += 2;
+        else if (rawSql[i] === "'") {
+          i++;
+          break;
+        } else i++;
+      }
+      continue;
+    }
+    if (ch === "$") {
+      const tagMatch = rawSql.slice(i).match(/^\$[a-zA-Z_0-9]*\$/);
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const endIdx = rawSql.indexOf(tag, i + tag.length);
+        if (endIdx >= 0) {
+          i = endIdx + tag.length;
+          continue;
+        }
+      }
+    }
+    if (ch === ";") {
+      stmts.push(rawSql.slice(start, i + 1));
+      start = i + 1;
+    }
+    i++;
+  }
+  if (start < n) stmts.push(rawSql.slice(start));
+  return stmts;
+}
 
-const NET_HTTP_RE =
-  /(?:SELECT|PERFORM)\s+net\.http_(?:get|post)\s*\([^;]*\)\s*;/gi;
+const UNSUPPORTED_EXT_STMT_RE =
+  /^\s*(?:--[^\n]*\n\s*)*CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting|pgjwt)["']?/i;
+
+const PUBLICATION_STMT_RE = /^\s*(?:--[^\n]*\n\s*)*(?:CREATE|ALTER|DROP)\s+PUBLICATION\b/i;
+
+const CRON_SCHEDULE_STMT_RE = /^\s*(?:--[^\n]*\n\s*)*(?:SELECT|PERFORM)\s+cron\.schedule\s*\(/i;
+
+const NET_HTTP_STMT_RE = /^\s*(?:--[^\n]*\n\s*)*(?:SELECT|PERFORM)\s+net\.http_(?:get|post)\s*\(/i;
+
+const PGVECTOR_EXT_STMT_RE =
+  /^(\s*(?:--[^\n]*\n\s*)*CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?)pgvector(["']?)/i;
+
+const INDEX_CONCURRENTLY_STMT_RE =
+  /^(\s*(?:--[^\n]*\n\s*)*(?:CREATE\s+(?:UNIQUE\s+)?|DROP\s+)INDEX)\s+CONCURRENTLY\s+/i;
 
 export function preprocessMigrationSQL(rawSql: string): { sql: string; warnings: string[] } {
   const warnings: string[] = [];
-  let sql = rawSql;
-
-  sql = sql.replace(UNSUPPORTED_EXT_RE, (match, extName: string) => {
-    warnings.push(`Stubbed unsupported PGlite extension '${extName}'`);
-    return `-- [rls-check stubbed] ${match.replace(/\r?\n/g, " ")}`;
+  const out = splitSqlStatements(rawSql).map((stmt) => {
+    const extMatch = stmt.match(UNSUPPORTED_EXT_STMT_RE);
+    if (extMatch) {
+      warnings.push(`Stubbed unsupported PGlite extension '${extMatch[1]}'`);
+      return `-- [rls-check stubbed] ${stmt.replace(/\r?\n/g, " ")}`;
+    }
+    if (PUBLICATION_STMT_RE.test(stmt)) {
+      warnings.push("Stubbed PUBLICATION statement for local PGlite replay");
+      return `-- [rls-check stubbed] ${stmt.replace(/\r?\n/g, " ")}`;
+    }
+    if (CRON_SCHEDULE_STMT_RE.test(stmt)) {
+      warnings.push("Stubbed cron.schedule() call for local replay");
+      return `-- [rls-check stubbed] ${stmt.replace(/\r?\n/g, " ")}`;
+    }
+    if (NET_HTTP_STMT_RE.test(stmt)) {
+      warnings.push("Stubbed net.http_*() call for local replay");
+      return `-- [rls-check stubbed] ${stmt.replace(/\r?\n/g, " ")}`;
+    }
+    if (PGVECTOR_EXT_STMT_RE.test(stmt)) {
+      return stmt.replace(PGVECTOR_EXT_STMT_RE, "$1vector$2");
+    }
+    if (INDEX_CONCURRENTLY_STMT_RE.test(stmt)) {
+      return stmt.replace(INDEX_CONCURRENTLY_STMT_RE, "$1 ");
+    }
+    return stmt;
   });
 
-  sql = sql.replace(PUBLICATION_RE, (match) => {
-    warnings.push("Stubbed PUBLICATION statement for local PGlite replay");
-    return `-- [rls-check stubbed] ${match.replace(/\r?\n/g, " ")}`;
-  });
-
-  sql = sql.replace(CRON_SCHEDULE_RE, (match) => {
-    warnings.push("Stubbed cron.schedule() call for local replay");
-    return `-- [rls-check stubbed] ${match.replace(/\r?\n/g, " ")}`;
-  });
-
-  sql = sql.replace(NET_HTTP_RE, (match) => {
-    warnings.push("Stubbed net.http_*() call for local replay");
-    return `-- [rls-check stubbed] ${match.replace(/\r?\n/g, " ")}`;
-  });
-
-  sql = sql.replace(/CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+/gi, "CREATE $1INDEX ");
-  sql = sql.replace(/DROP\s+INDEX\s+CONCURRENTLY\s+/gi, "DROP INDEX ");
-  sql = sql.replace(/(CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?)pgvector(["']?)/gi, "$1vector$2");
-
-  return { sql, warnings };
+  return { sql: out.join(""), warnings };
 }
