@@ -4,6 +4,7 @@ import path from "node:path";
 import { loadRlsConfig } from "./config.js";
 import { diffContracts, readContract, writeContract } from "./contract.js";
 import { formatMarkdownReport, formatSarifReport, formatTextReport } from "./diagnostics.js";
+import { runMcpStdioServer } from "./mcp.js";
 import { runRlsCheck, runRlsCheckFromFiles } from "./prober.js";
 import { SNAPSHOT_EXPORT_SQL, snapshotToMigrationSql, type SnapshotSchema } from "./snapshot.js";
 
@@ -69,6 +70,7 @@ async function main() {
         "  rls-check contract [migrations-dir] [--snapshot schema.json] [--write [rls.contract.json]] [--accept-existing] [--config rls.toml]",
         "  rls-check diff [migrations-dir] [--snapshot schema.json] [--base rls.contract.json] [--format text|json|markdown] [--config rls.toml]",
         "  rls-check snapshot-sql",
+        "  rls-check mcp",
         "  rls-check init [--dir .]",
       ].join("\n")
     );
@@ -77,6 +79,11 @@ async function main() {
 
   if (args[0] === "snapshot-sql") {
     console.log(SNAPSHOT_EXPORT_SQL);
+    process.exit(0);
+  }
+
+  if (args[0] === "mcp") {
+    await runMcpStdioServer();
     process.exit(0);
   }
 

@@ -652,3 +652,46 @@ CREATE POLICY fast_sel ON public.fast_tbl FOR SELECT TO authenticated USING (use
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("mcp stdio server handles initialize, tools/list, get_snapshot_sql, and inline check_rls", async () => {
+  const cliPath = path.resolve("dist/src/cli.js");
+  const requests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 2, method: "tools/list" },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "get_snapshot_sql", arguments: {} } },
+    {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "check_rls",
+        arguments: {
+          sqlFiles: [
+            {
+              rel: "migrations/0001_leak.sql",
+              content: `CREATE TABLE public.mcp_notes (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid NOT NULL, body text NOT NULL);`,
+            },
+          ],
+        },
+      },
+    },
+  ]
+    .map((r) => JSON.stringify(r))
+    .join("\n") + "\n";
+
+  const out = execFileSync(process.execPath, [cliPath, "mcp"], { input: requests, encoding: "utf8" });
+  const lines = out
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => JSON.parse(l));
+  assert.equal(lines.length, 4);
+  assert.equal(lines[0].result.serverInfo.name, "rls-check-cli");
+  assert.deepEqual(
+    lines[1].result.tools.map((t: { name: string }) => t.name),
+    ["check_rls", "diff_rls_contract", "get_snapshot_sql"]
+  );
+  assert.ok(lines[2].result.content[0].text.includes("pg_policies"));
+  const checkPayload = JSON.parse(lines[3].result.content[0].text);
+  assert.ok(checkPayload.findings.some((f: { ruleId: string }) => f.ruleId === "RLS-001"));
+});
