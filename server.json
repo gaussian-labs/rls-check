@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.gaussian-labs/rls-check",
+  "title": "rls-check",
+  "description": "Test Postgres & Supabase RLS migrations in memory (~1.3s), zero Docker, with verified SQL fixes.",
+  "websiteUrl": "https://www.gaussianlabs.dev/rls-check",
+  "repository": {
+    "url": "https://github.com/gaussian-labs/rls-check",
+    "source": "github"
+  },
+  "version": "0.4.2",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://rls-check-app-135010851380.us-central1.run.app/mcp"
+    }
+  ]
+}
