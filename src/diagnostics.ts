@@ -14,6 +14,16 @@ function escapeMd(raw: string): string {
 export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = []): string {
   const lines: string[] = [];
 
+  if (report.replayStatus === "partial") {
+    lines.push(
+      `WARN: Partial replay (${report.failedMigrations?.length || 0} migration(s) failed). Downstream results may be marked unprobed.`
+    );
+    for (const fm of report.failedMigrations || []) {
+      lines.push(`  - ${fm.file}: ${fm.error}`);
+    }
+    lines.push("");
+  }
+
   if (report.warnings.length > 0) {
     for (const w of report.warnings) {
       lines.push(`WARN: ${w}`);
@@ -42,6 +52,12 @@ export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = 
     lines.push(`  --> ${f.file}:${f.line}`);
     lines.push(`  | Counterexample: ${f.counterexample}`);
     lines.push(`  = help: ${f.help}`);
+    if (f.verifiedPatch) {
+      lines.push(`  = verified fix (proven in PGlite):`);
+      for (const pl of f.verifiedPatch.split("\n")) {
+        lines.push(`      ${pl}`);
+      }
+    }
     lines.push("");
   }
 
@@ -82,13 +98,32 @@ export function formatMarkdownReport(report: ProbeReport, drifts: ContractDrift[
     lines.push("");
   }
 
+  if (report.replayStatus === "partial") {
+    lines.push(
+      `> **Partial replay:** ${report.failedMigrations?.length || 0} migration(s) failed to apply cleanly. Results should not be treated as complete coverage.`
+    );
+    lines.push("");
+  }
+
   if (report.findings.length > 0) {
     lines.push("| Severity | Rule | Target | Location | Fix |");
     lines.push("| :--- | :--- | :--- | :--- | :--- |");
     for (const f of report.findings) {
+      const fixText = f.verifiedPatch ? `${escapeMd(f.help)} *(verified SQL patch available)*` : escapeMd(f.help);
       lines.push(
-        `| ${escapeMd(f.severity)} | \`${escapeMd(f.ruleId)}\` | \`${escapeMd(f.table)}\` | \`${escapeMd(f.file)}:${f.line}\` | ${escapeMd(f.help)} |`
+        `| ${escapeMd(f.severity)} | \`${escapeMd(f.ruleId)}\` | \`${escapeMd(f.table)}\` | \`${escapeMd(f.file)}:${f.line}\` | ${fixText} |`
       );
+    }
+    const verified = report.findings.filter((f) => f.verifiedPatch);
+    if (verified.length > 0) {
+      lines.push("");
+      lines.push("#### Verified SQL fixes (proven inside PGlite)");
+      for (const f of verified) {
+        lines.push(`- \`${escapeMd(f.ruleId)}\` on \`${escapeMd(f.table)}\`:`);
+        lines.push("```sql");
+        lines.push(f.verifiedPatch!);
+        lines.push("```");
+      }
     }
   }
 
@@ -104,7 +139,7 @@ export function formatSarifReport(report: ProbeReport): string {
         tool: {
           driver: {
             name: "rls-check",
-            version: "0.3.0",
+            version: "0.4.0",
             informationUri: "https://github.com/gaussian-labs/rls-check",
           },
         },

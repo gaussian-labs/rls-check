@@ -4,7 +4,8 @@ import path from "node:path";
 import { loadRlsConfig } from "./config.js";
 import { diffContracts, readContract, writeContract } from "./contract.js";
 import { formatMarkdownReport, formatSarifReport, formatTextReport } from "./diagnostics.js";
-import { runRlsCheck } from "./prober.js";
+import { runRlsCheck, runRlsCheckFromFiles } from "./prober.js";
+import { SNAPSHOT_EXPORT_SQL, snapshotToMigrationSql, type SnapshotSchema } from "./snapshot.js";
 
 function findMigrationsDir(explicitDir?: string): string {
   if (explicitDir) return explicitDir;
@@ -64,12 +65,18 @@ async function main() {
     console.log(
       [
         "Usage:",
-        "  rls-check [migrations-dir] [--format text|json|sarif|markdown] [--config rls.toml]",
-        "  rls-check contract [migrations-dir] [--write [rls.contract.json]] [--accept-existing] [--config rls.toml]",
-        "  rls-check diff [migrations-dir] [--base rls.contract.json] [--format text|json|markdown] [--config rls.toml]",
+        "  rls-check [migrations-dir] [--snapshot schema.json] [--format text|json|sarif|markdown] [--config rls.toml]",
+        "  rls-check contract [migrations-dir] [--snapshot schema.json] [--write [rls.contract.json]] [--accept-existing] [--config rls.toml]",
+        "  rls-check diff [migrations-dir] [--snapshot schema.json] [--base rls.contract.json] [--format text|json|markdown] [--config rls.toml]",
+        "  rls-check snapshot-sql",
         "  rls-check init [--dir .]",
       ].join("\n")
     );
+    process.exit(0);
+  }
+
+  if (args[0] === "snapshot-sql") {
+    console.log(SNAPSHOT_EXPORT_SQL);
     process.exit(0);
   }
 
@@ -90,6 +97,7 @@ async function main() {
   let writeFlag = false;
   let writePath = "rls.contract.json";
   let acceptExisting = false;
+  let snapshotPath: string | undefined;
 
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -99,6 +107,8 @@ async function main() {
       configPath = rest[++i];
     } else if (a === "--base" && rest[i + 1]) {
       basePath = rest[++i];
+    } else if (a === "--snapshot" && rest[i + 1]) {
+      snapshotPath = rest[++i];
     } else if (a === "--write") {
       writeFlag = true;
       if (rest[i + 1] && !rest[i + 1].startsWith("-")) {
@@ -111,12 +121,21 @@ async function main() {
     }
   }
 
-  const migDir = findMigrationsDir(dirArg);
-  const cfg = loadRlsConfig(migDir, configPath);
-  const report = await runRlsCheck(migDir, {
-    anonAllowedTables: cfg.anonAllowed,
-    ignoreTables: cfg.ignoreTables,
-  });
+  const cfg = snapshotPath ? loadRlsConfig(".", configPath) : loadRlsConfig(findMigrationsDir(dirArg), configPath);
+  const report = snapshotPath
+    ? await runRlsCheckFromFiles(
+        [
+          {
+            rel: "snapshot/schema.sql",
+            content: snapshotToMigrationSql(JSON.parse(readFileSync(path.resolve(snapshotPath), "utf8")) as SnapshotSchema),
+          },
+        ],
+        { anonAllowedTables: cfg.anonAllowed, ignoreTables: cfg.ignoreTables }
+      )
+    : await runRlsCheck(findMigrationsDir(dirArg), {
+        anonAllowedTables: cfg.anonAllowed,
+        ignoreTables: cfg.ignoreTables,
+      });
 
   if (subcommand === "contract") {
     const blocking = report.findings.filter((f) => f.severity === "CRITICAL" || f.severity === "HIGH");

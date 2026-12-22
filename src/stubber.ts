@@ -148,10 +148,13 @@ GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
 CREATE TABLE IF NOT EXISTS storage.buckets (
   id text PRIMARY KEY,
   name text NOT NULL,
+  owner uuid,
+  owner_id text,
   public boolean DEFAULT false,
   file_size_limit bigint,
   allowed_mime_types text[],
-  created_at timestamptz DEFAULT now()
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS storage.objects (
@@ -159,11 +162,20 @@ CREATE TABLE IF NOT EXISTS storage.objects (
   bucket_id text REFERENCES storage.buckets(id),
   name text,
   owner uuid,
-  created_at timestamptz DEFAULT now()
+  owner_id text,
+  metadata jsonb DEFAULT '{}'::jsonb,
+  path_tokens text[] GENERATED ALWAYS AS (string_to_array(name, '/')) STORED,
+  version text,
+  user_metadata jsonb DEFAULT '{}'::jsonb,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now(),
+  last_accessed_at timestamptz DEFAULT now()
 );
 
+ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
-GRANT ALL ON storage.buckets TO anon, authenticated, service_role;
+GRANT SELECT ON storage.buckets TO anon, authenticated;
+GRANT ALL ON storage.buckets TO service_role;
 GRANT ALL ON storage.objects TO anon, authenticated, service_role;
 
 CREATE OR REPLACE FUNCTION storage.foldername(name text)
@@ -276,20 +288,37 @@ function splitSqlStatements(rawSql: string): string[] {
   return stmts;
 }
 
-const UNSUPPORTED_EXT_STMT_RE =
-  /^\s*(?:--[^\n]*\n\s*)*CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting|pgjwt)["']?/i;
+const LEADING_TRIVIA = "(?:\\s|--[^\\n]*\\n|/\\*[\\s\\S]*?\\*/)*";
 
-const PUBLICATION_STMT_RE = /^\s*(?:--[^\n]*\n\s*)*(?:CREATE|ALTER|DROP)\s+PUBLICATION\b/i;
+const UNSUPPORTED_EXT_STMT_RE = new RegExp(
+  `^${LEADING_TRIVIA}CREATE\\s+EXTENSION\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting|pgjwt)["']?`,
+  "i"
+);
 
-const CRON_SCHEDULE_STMT_RE = /^\s*(?:--[^\n]*\n\s*)*(?:SELECT|PERFORM)\s+cron\.schedule\s*\(/i;
+const PUBLICATION_STMT_RE = new RegExp(
+  `^${LEADING_TRIVIA}(?:CREATE|ALTER|DROP)\\s+PUBLICATION\\b`,
+  "i"
+);
 
-const NET_HTTP_STMT_RE = /^\s*(?:--[^\n]*\n\s*)*(?:SELECT|PERFORM)\s+net\.http_(?:get|post)\s*\(/i;
+const CRON_SCHEDULE_STMT_RE = new RegExp(
+  `^${LEADING_TRIVIA}(?:SELECT|PERFORM)\\s+cron\\.schedule\\s*\\(`,
+  "i"
+);
 
-const PGVECTOR_EXT_STMT_RE =
-  /^(\s*(?:--[^\n]*\n\s*)*CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?)pgvector(["']?)/i;
+const NET_HTTP_STMT_RE = new RegExp(
+  `^${LEADING_TRIVIA}(?:SELECT|PERFORM)\\s+net\\.http_(?:get|post)\\s*\\(`,
+  "i"
+);
 
-const INDEX_CONCURRENTLY_STMT_RE =
-  /^(\s*(?:--[^\n]*\n\s*)*(?:CREATE\s+(?:UNIQUE\s+)?|DROP\s+)INDEX)\s+CONCURRENTLY\s+/i;
+const PGVECTOR_EXT_STMT_RE = new RegExp(
+  `^(${LEADING_TRIVIA}CREATE\\s+EXTENSION\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["']?)pgvector(["']?)`,
+  "i"
+);
+
+const INDEX_CONCURRENTLY_STMT_RE = new RegExp(
+  `^(${LEADING_TRIVIA}(?:CREATE\\s+(?:UNIQUE\\s+)?|DROP\\s+)INDEX)\\s+CONCURRENTLY\\s+`,
+  "i"
+);
 
 export function preprocessMigrationSQL(rawSql: string): { sql: string; warnings: string[] } {
   const warnings: string[] = [];
@@ -301,6 +330,10 @@ export function preprocessMigrationSQL(rawSql: string): { sql: string; warnings:
     }
     if (PUBLICATION_STMT_RE.test(stmt)) {
       warnings.push("Stubbed PUBLICATION statement for local PGlite replay");
+      return `-- [rls-check stubbed] ${stmt.replace(/\r?\n/g, " ")}`;
+    }
+    if (/\b(?:CREATE|ALTER|DROP)\s+PUBLICATION\b/i.test(stmt) && /\bsupabase_realtime\b/i.test(stmt)) {
+      warnings.push("Stubbed supabase_realtime PUBLICATION block for local PGlite replay");
       return `-- [rls-check stubbed] ${stmt.replace(/\r?\n/g, " ")}`;
     }
     if (CRON_SCHEDULE_STMT_RE.test(stmt)) {

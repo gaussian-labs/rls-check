@@ -8,6 +8,7 @@ import { loadRlsConfig, parseRlsToml } from "../src/config.js";
 import { diffContracts } from "../src/contract.js";
 import { formatMarkdownReport, formatSarifReport, formatTextReport } from "../src/diagnostics.js";
 import { runRlsCheck, runRlsCheckFromFiles, stripPgCommentsAndStrings } from "../src/prober.js";
+import { SNAPSHOT_EXPORT_SQL, snapshotToMigrationSql } from "../src/snapshot.js";
 import { preprocessMigrationSQL } from "../src/stubber.js";
 
 test("detects RLS-001..RLS-006 on vulnerable Supabase migration with pg_net/pg_cron/publications", async () => {
@@ -72,7 +73,7 @@ CREATE POLICY ord_del ON public.orders FOR DELETE TO authenticated USING (user_i
     assert.match(text, /ERROR\[RLS-005\]/);
     const sarif = JSON.parse(formatSarifReport(report));
     assert.equal(sarif.version, "2.1.0");
-    assert.equal(sarif.runs[0].tool.driver.version, "0.3.0");
+    assert.equal(sarif.runs[0].tool.driver.version, "0.4.0");
     assert.ok(sarif.runs[0].results.length >= 6);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -117,10 +118,13 @@ CREATE TABLE public.org_members (
   tier public.plan_tier NOT NULL
 );
 ALTER TABLE public.org_members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY mem_sel ON public.org_members FOR SELECT TO authenticated USING (user_id = auth.uid());
-CREATE POLICY mem_ins ON public.org_members FOR INSERT TO authenticated WITH CHECK (user_id = auth.uid());
-CREATE POLICY mem_upd ON public.org_members FOR UPDATE TO authenticated USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
-CREATE POLICY mem_del ON public.org_members FOR DELETE TO authenticated USING (user_id = auth.uid());
+CREATE POLICY mem_sel ON public.org_members FOR SELECT TO authenticated USING (user_id = (select auth.uid()));
+CREATE POLICY mem_ins ON public.org_members FOR INSERT TO authenticated WITH CHECK (user_id = (select auth.uid()));
+CREATE POLICY mem_upd ON public.org_members FOR UPDATE TO authenticated USING (user_id = (select auth.uid())) WITH CHECK (user_id = (select auth.uid()));
+CREATE POLICY mem_del ON public.org_members FOR DELETE TO authenticated USING (user_id = (select auth.uid()));
+-- Prevent authenticated users from mutating org_id on their own org_members row (RLS-011)
+REVOKE UPDATE ON public.org_members FROM authenticated;
+GRANT UPDATE (tier) ON public.org_members TO authenticated;
 
 CREATE TABLE public.projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -130,14 +134,14 @@ CREATE TABLE public.projects (
 ALTER TABLE public.projects ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY proj_sel ON public.projects FOR SELECT TO authenticated
-  USING (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = auth.uid()));
+  USING (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = (select auth.uid())));
 CREATE POLICY proj_ins ON public.projects FOR INSERT TO authenticated
-  WITH CHECK (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = auth.uid()));
+  WITH CHECK (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = (select auth.uid())));
 CREATE POLICY proj_upd ON public.projects FOR UPDATE TO authenticated
-  USING (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = auth.uid()))
-  WITH CHECK (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = auth.uid()));
+  USING (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = (select auth.uid())))
+  WITH CHECK (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = (select auth.uid())));
 CREATE POLICY proj_del ON public.projects FOR DELETE TO authenticated
-  USING (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = auth.uid()));
+  USING (EXISTS (SELECT 1 FROM public.org_members m WHERE m.org_id = projects.org_id AND m.user_id = (select auth.uid())));
 `,
       "utf8"
     );
@@ -420,10 +424,10 @@ CREATE TABLE public.embeddings (
   vec vector(3) NOT NULL
 );
 ALTER TABLE public.embeddings ENABLE ROW LEVEL SECURITY;
-CREATE POLICY emb_sel ON public.embeddings FOR SELECT TO authenticated USING (user_id = auth.uid());
-CREATE POLICY emb_ins ON public.embeddings FOR INSERT TO authenticated WITH CHECK (user_id = auth.uid());
-CREATE POLICY emb_upd ON public.embeddings FOR UPDATE TO authenticated USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
-CREATE POLICY emb_del ON public.embeddings FOR DELETE TO authenticated USING (user_id = auth.uid());
+CREATE POLICY emb_sel ON public.embeddings FOR SELECT TO authenticated USING (user_id = (select auth.uid()));
+CREATE POLICY emb_ins ON public.embeddings FOR INSERT TO authenticated WITH CHECK (user_id = (select auth.uid()));
+CREATE POLICY emb_upd ON public.embeddings FOR UPDATE TO authenticated USING (user_id = (select auth.uid())) WITH CHECK (user_id = (select auth.uid()));
+CREATE POLICY emb_del ON public.embeddings FOR DELETE TO authenticated USING (user_id = (select auth.uid()));
 `,
     },
   ]);
@@ -461,4 +465,190 @@ CREATE POLICY emb_del ON public.embeddings FOR DELETE TO authenticated USING (us
   unprobedBase.tables["public.t1"].authenticated.userMetadataEscalation = "unprobed";
   const escDrifts = diffContracts(unprobedBase, cur);
   assert.ok(escDrifts.some((d) => d.kind === "widening" && d.field === "authenticated.userMetadataEscalation"));
+});
+
+test("partial replay, multi-schema isolation, RLS-009 storage probing, semantic RLS-011, and SAVEPOINT verified patches", async () => {
+  // 1. Partial replay continues past failing migration and reports replayStatus = "partial"
+  const partialReport = await runRlsCheckFromFiles([
+    { rel: "migrations/0001_broken.sql", content: `SELECT * FROM nonexistent_table_xyz;` },
+    {
+      rel: "migrations/0002_good.sql",
+      content: `
+CREATE TABLE public.after_fail (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  data text NOT NULL
+);
+ALTER TABLE public.after_fail ENABLE ROW LEVEL SECURITY;
+CREATE POLICY af_all ON public.after_fail FOR ALL TO authenticated USING (true) WITH CHECK (true);
+`,
+    },
+  ]);
+  assert.equal(partialReport.replayStatus, "partial");
+  assert.equal(partialReport.failedMigrations.length, 1);
+  assert.equal(partialReport.contract.replayStatus, "partial");
+  const af004 = partialReport.findings.find((f) => f.ruleId === "RLS-004" && f.table === "public.after_fail");
+  assert.ok(af004, "expected RLS-004 on table created after failed migration");
+  assert.ok(af004.verifiedPatch && /AS RESTRICTIVE/i.test(af004.verifiedPatch), "expected SAVEPOINT-verified restrictive patch");
+  const mdPartial = formatMarkdownReport(partialReport);
+  assert.match(mdPartial, /Partial replay/i);
+  assert.match(mdPartial, /Verified SQL fixes/i);
+
+  // 2. Multi-schema isolation + cross-schema FK + RLS-009 storage + semantic RLS-011
+  const deepReport = await runRlsCheckFromFiles([
+    {
+      rel: "migrations/0001_deep.sql",
+      content: `
+CREATE SCHEMA IF NOT EXISTS app;
+GRANT USAGE ON SCHEMA app TO anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT ALL ON TABLES TO anon, authenticated, service_role;
+
+CREATE TABLE public.profiles (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  bio text,
+  plan_level text NOT NULL DEFAULT 'free'
+);
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+CREATE POLICY prof_sel ON public.profiles FOR SELECT TO authenticated USING (user_id = auth.uid());
+CREATE POLICY prof_ins ON public.profiles FOR INSERT TO authenticated WITH CHECK (user_id = auth.uid());
+CREATE POLICY prof_upd ON public.profiles FOR UPDATE TO authenticated USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+CREATE POLICY prof_del ON public.profiles FOR DELETE TO authenticated USING (user_id = auth.uid());
+
+-- Policy referencing plan_level proves plan_level is auth-bearing for semantic RLS-011
+CREATE TABLE app.billing (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  profile_id uuid NOT NULL REFERENCES public.profiles(id),
+  amount integer NOT NULL
+);
+ALTER TABLE app.billing ENABLE ROW LEVEL SECURITY;
+CREATE POLICY bill_sel ON app.billing FOR SELECT TO authenticated
+  USING (EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = billing.profile_id AND p.user_id = auth.uid() AND p.plan_level = 'pro'));
+
+-- Storage buckets & leaky policy (RLS-009)
+INSERT INTO storage.buckets (id, name, public) VALUES ('public_assets', 'public_assets', true);
+INSERT INTO storage.buckets (id, name, public) VALUES ('docs', 'docs', false);
+CREATE POLICY docs_bad_all ON storage.objects FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+`,
+    },
+  ]);
+
+  assert.equal(deepReport.replayStatus, "complete");
+  // Multi-schema tables tracked independently
+  assert.ok(deepReport.contract.tables["public.profiles"], "expected public.profiles in contract");
+  assert.ok(deepReport.contract.tables["app.billing"], "expected app.billing in contract");
+
+  // RLS-011 flags auth-bearing plan_level (with verified REVOKE UPDATE patch), NOT unreferenced bio
+  const r011 = deepReport.findings.filter((f) => f.ruleId === "RLS-011");
+  assert.ok(r011.some((f) => f.table === "public.profiles" && /plan_level/.test(f.title)), `expected RLS-011 on plan_level, got ${JSON.stringify(r011)}`);
+  assert.ok(!r011.some((f) => /\bbio\b/.test(f.title)), "did not expect RLS-011 on unreferenced bio column");
+  const planFix = r011.find((f) => /plan_level/.test(f.title))?.verifiedPatch;
+  assert.ok(planFix && /REVOKE UPDATE/i.test(planFix), "expected verified REVOKE UPDATE patch for RLS-011");
+  assert.deepEqual(deepReport.contract.tables["public.profiles"].authenticated.selfEscalationCols, ["plan_level"]);
+
+  // RLS-009 flags public_assets (public=true) and docs (anon/cross-tenant leak)
+  const r009 = deepReport.findings.filter((f) => f.ruleId === "RLS-009");
+  assert.ok(r009.some((f) => f.table === "storage:public_assets"), "expected RLS-009 for public_assets bucket");
+  assert.ok(r009.some((f) => f.table === "storage:docs" && /anon/i.test(f.title)), "expected RLS-009 anon leak on docs bucket");
+  assert.ok(r009.some((f) => f.table === "storage:docs" && /SELECT/i.test(f.title)), "expected RLS-009 cross-tenant SELECT on docs bucket");
+  assert.ok(deepReport.contract.storage?.docs, "expected docs in contract.storage");
+
+  // 3. Hardened private bucket with foldername(name)[1] = auth.uid()::text passes RLS-009 cleanly
+  const safeStorage = await runRlsCheckFromFiles([
+    {
+      rel: "migrations/0001_safe_storage.sql",
+      content: `
+INSERT INTO storage.buckets (id, name, public) VALUES ('private_docs', 'private_docs', false);
+CREATE POLICY pd_sel ON storage.objects FOR SELECT TO authenticated USING (bucket_id = 'private_docs' AND (storage.foldername(name))[1] = auth.uid()::text);
+CREATE POLICY pd_ins ON storage.objects FOR INSERT TO authenticated WITH CHECK (bucket_id = 'private_docs' AND (storage.foldername(name))[1] = auth.uid()::text);
+CREATE POLICY pd_del ON storage.objects FOR DELETE TO authenticated USING (bucket_id = 'private_docs' AND (storage.foldername(name))[1] = auth.uid()::text);
+`,
+    },
+  ]);
+  assert.deepEqual(safeStorage.findings.filter((f) => f.ruleId === "RLS-009"), []);
+  assert.equal(safeStorage.contract.storage?.private_docs.authSelect, "own_row");
+  assert.equal(safeStorage.contract.storage?.private_docs.anonSelect, "deny");
+});
+
+test("detects RLS-012 initPlan perf trap and runs zero-cred --snapshot schema.json end-to-end", async () => {
+  // 1. RLS-012 catches unwrapped auth.uid() and passes (select auth.uid())
+  const perfReport = await runRlsCheckFromFiles([
+    {
+      rel: "migrations/0001_perf.sql",
+      content: `
+CREATE TABLE public.slow_tbl (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL
+);
+ALTER TABLE public.slow_tbl ENABLE ROW LEVEL SECURITY;
+CREATE POLICY slow_sel ON public.slow_tbl FOR SELECT TO authenticated USING (user_id = auth.uid());
+
+CREATE TABLE public.fast_tbl (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL
+);
+ALTER TABLE public.fast_tbl ENABLE ROW LEVEL SECURITY;
+CREATE POLICY fast_sel ON public.fast_tbl FOR SELECT TO authenticated USING (user_id = (select auth.uid()));
+`,
+    },
+  ]);
+  const r012 = perfReport.findings.filter((f) => f.ruleId === "RLS-012");
+  assert.ok(r012.some((f) => f.table === "public.slow_tbl" && f.severity === "MEDIUM"), "expected RLS-012 on slow_tbl");
+  assert.ok(!r012.some((f) => f.table === "public.fast_tbl"), "did not expect RLS-012 on fast_tbl");
+
+  // 2. Snapshot SQL is strictly metadata-only (no user table SELECT *)
+  assert.ok(SNAPSHOT_EXPORT_SQL.includes("pg_policies"));
+  assert.ok(SNAPSHOT_EXPORT_SQL.includes("storage.buckets"));
+  assert.ok(!/SELECT\s+\*\s+FROM/i.test(SNAPSHOT_EXPORT_SQL));
+
+  // 3. snapshotToMigrationSql feeds straight into runRlsCheckFromFiles & catches drift
+  const sql = snapshotToMigrationSql({
+    version: 1,
+    schemas: ["public"],
+    tables: [
+      {
+        schema: "public",
+        name: "live_drift_docs",
+        rlsEnabled: true,
+        columns: [
+          { name: "id", type: "uuid", notNull: true, defaultExpr: "gen_random_uuid()" },
+          { name: "user_id", type: "uuid", notNull: true },
+          { name: "secret", type: "text", notNull: true },
+        ],
+        primaryKey: ["id"],
+      },
+    ],
+    grants: [
+      { schema: "public", table: "live_drift_docs", anonSelect: true, authSelect: true, authInsert: true, authUpdate: true, authDelete: true },
+    ],
+    policies: [
+      {
+        schema: "public",
+        table: "live_drift_docs",
+        name: "open_all",
+        permissive: "PERMISSIVE",
+        cmd: "ALL",
+        roles: ["anon", "authenticated"],
+        qual: "true",
+        withCheck: "true",
+      },
+    ],
+  });
+  const snapReport = await runRlsCheckFromFiles([{ rel: "snapshot/schema.sql", content: sql }]);
+  assert.ok(snapReport.findings.some((f) => f.ruleId === "RLS-003" && f.table === "public.live_drift_docs"));
+  assert.ok(snapReport.findings.some((f) => f.ruleId === "RLS-004" && f.table === "public.live_drift_docs"));
+
+  // 4. CLI --snapshot works cleanly
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "rls-snap-"));
+  try {
+    const snapPath = path.join(tmp, "schema.json");
+    writeFileSync(snapPath, JSON.stringify({ version: 1, tables: [], policies: [] }), "utf8");
+    const cliPath = path.resolve("dist/src/cli.js");
+    const out = execFileSync(process.execPath, [cliPath, "--snapshot", snapPath, "--format", "json"], { encoding: "utf8" });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.replayStatus, "complete");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

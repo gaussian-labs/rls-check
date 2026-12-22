@@ -15,7 +15,16 @@ export interface TableContract {
     update: AccessLevel;
     delete: AccessLevel;
     userMetadataEscalation: TriBool;
+    selfEscalationCols?: string[];
   };
+}
+
+export interface StorageBucketContract {
+  public: boolean;
+  anonSelect: AccessLevel;
+  authSelect: AccessLevel;
+  authInsert: AccessLevel;
+  authDelete: AccessLevel;
 }
 
 export interface ViewContract {
@@ -35,10 +44,13 @@ export interface RpcContract {
 
 export interface AccessContract {
   version: 1;
+  replayStatus?: "complete" | "partial";
+  failedMigrations?: string[];
   acceptedFindings?: string[];
   tables: Record<string, TableContract>;
   views: Record<string, ViewContract>;
   rpcs: Record<string, RpcContract>;
+  storage?: Record<string, StorageBucketContract>;
 }
 
 export interface ContractDrift {
@@ -72,6 +84,15 @@ export function normalizeContract(c: AccessContract): AccessContract {
     views: sortRecord(c.views),
     rpcs: sortRecord(c.rpcs),
   };
+  if (c.replayStatus) {
+    out.replayStatus = c.replayStatus;
+  }
+  if (c.failedMigrations && c.failedMigrations.length > 0) {
+    out.failedMigrations = Array.from(new Set(c.failedMigrations)).sort();
+  }
+  if (c.storage && Object.keys(c.storage).length > 0) {
+    out.storage = sortRecord(c.storage);
+  }
   if (c.acceptedFindings && c.acceptedFindings.length > 0) {
     out.acceptedFindings = Array.from(new Set(c.acceptedFindings)).sort();
   }
@@ -85,10 +106,13 @@ export function readContract(filePath: string): AccessContract {
   }
   return normalizeContract({
     version: 1,
+    replayStatus: raw.replayStatus,
+    failedMigrations: raw.failedMigrations,
     acceptedFindings: raw.acceptedFindings,
     tables: raw.tables || {},
     views: raw.views || {},
     rpcs: raw.rpcs || {},
+    storage: raw.storage,
   });
 }
 
@@ -354,6 +378,49 @@ export function diffContracts(base: AccessContract, current: AccessContract): Co
     } else if (!prev.checksAuthUid && cur.checksAuthUid) {
       drifts.push({ kind: "tightening", subject: name, field: "checksAuthUid", from: "false", to: "true", message: `${name}: auth.uid() guard added` });
     }
+  }
+
+  // Self-row escalation columns (RLS-011)
+  for (const [name, cur] of Object.entries(current.tables)) {
+    const prevCols = new Set(base.tables[name]?.authenticated.selfEscalationCols || []);
+    const curCols = new Set(cur.authenticated.selfEscalationCols || []);
+    for (const col of curCols) {
+      if (!prevCols.has(col)) {
+        drifts.push({
+          kind: "widening",
+          subject: name,
+          field: `authenticated.selfEscalationCols.${col}`,
+          from: "protected",
+          to: "mutable",
+          message: `${name}: auth-bearing column '${col}' became self-mutable`,
+        });
+      }
+    }
+  }
+
+  // Storage buckets (RLS-009)
+  const baseStorage = base.storage || {};
+  const curStorage = current.storage || {};
+  for (const [name, cur] of Object.entries(curStorage)) {
+    const prev = baseStorage[name];
+    if (!prev) {
+      if (cur.public) {
+        drifts.push({ kind: "widening", subject: `storage:${name}`, field: "public", from: "missing", to: "true", message: `New storage bucket '${name}' is public` });
+      }
+      if (cur.anonSelect === "allow") {
+        drifts.push({ kind: "widening", subject: `storage:${name}`, field: "anonSelect", from: "missing", to: "allow", message: `New storage bucket '${name}' allows anon SELECT` });
+      }
+      continue;
+    }
+    if (!prev.public && cur.public) {
+      drifts.push({ kind: "widening", subject: `storage:${name}`, field: "public", from: "false", to: "true", message: `storage:${name}: bucket became public` });
+    } else if (prev.public && !cur.public) {
+      drifts.push({ kind: "tightening", subject: `storage:${name}`, field: "public", from: "true", to: "false", message: `storage:${name}: bucket became private` });
+    }
+    compareAccess(drifts, `storage:${name}`, "anonSelect", prev.anonSelect, cur.anonSelect);
+    compareAccess(drifts, `storage:${name}`, "authSelect", prev.authSelect, cur.authSelect);
+    compareAccess(drifts, `storage:${name}`, "authInsert", prev.authInsert, cur.authInsert);
+    compareAccess(drifts, `storage:${name}`, "authDelete", prev.authDelete, cur.authDelete);
   }
 
   return drifts;
