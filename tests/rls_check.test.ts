@@ -73,7 +73,7 @@ CREATE POLICY ord_del ON public.orders FOR DELETE TO authenticated USING (user_i
     assert.match(text, /ERROR\[RLS-005\]/);
     const sarif = JSON.parse(formatSarifReport(report));
     assert.equal(sarif.version, "2.1.0");
-    assert.equal(sarif.runs[0].tool.driver.version, "0.4.0");
+    assert.equal(sarif.runs[0].tool.driver.version, "0.4.2");
     assert.ok(sarif.runs[0].results.length >= 6);
   } finally {
     rmSync(tmp, { recursive: true, force: true });

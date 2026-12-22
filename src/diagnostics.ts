@@ -11,6 +11,23 @@ function escapeMd(raw: string): string {
     .replace(/\r?\n/g, " ");
 }
 
+const SEV_RANK: Record<string, number> = {
+  CRITICAL: 0,
+  HIGH: 1,
+  MEDIUM: 2,
+};
+
+export function sortFindingsBySeverity<T extends { severity: string; ruleId: string; table: string }>(
+  findings: T[]
+): T[] {
+  return [...findings].sort(
+    (a, b) =>
+      (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9) ||
+      a.ruleId.localeCompare(b.ruleId) ||
+      a.table.localeCompare(b.table)
+  );
+}
+
 export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = []): string {
   const lines: string[] = [];
 
@@ -47,13 +64,13 @@ export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = 
     return lines.join("\n");
   }
 
-  for (const f of report.findings) {
+  for (const f of sortFindingsBySeverity(report.findings)) {
     lines.push(`${f.severity === "CRITICAL" || f.severity === "HIGH" ? "ERROR" : "WARN"}[${f.ruleId}] ${f.title}`);
     lines.push(`  --> ${f.file}:${f.line}`);
     lines.push(`  | Counterexample: ${f.counterexample}`);
     lines.push(`  = help: ${f.help}`);
     if (f.verifiedPatch) {
-      lines.push(`  = verified fix (proven in PGlite):`);
+      lines.push(`  = verified fix (tested against your schema):`);
       for (const pl of f.verifiedPatch.split("\n")) {
         lines.push(`      ${pl}`);
       }
@@ -106,18 +123,19 @@ export function formatMarkdownReport(report: ProbeReport, drifts: ContractDrift[
   }
 
   if (report.findings.length > 0) {
+    const ordered = sortFindingsBySeverity(report.findings);
     lines.push("| Severity | Rule | Target | Location | Fix |");
     lines.push("| :--- | :--- | :--- | :--- | :--- |");
-    for (const f of report.findings) {
+    for (const f of ordered) {
       const fixText = f.verifiedPatch ? `${escapeMd(f.help)} *(verified SQL patch available)*` : escapeMd(f.help);
       lines.push(
         `| ${escapeMd(f.severity)} | \`${escapeMd(f.ruleId)}\` | \`${escapeMd(f.table)}\` | \`${escapeMd(f.file)}:${f.line}\` | ${fixText} |`
       );
     }
-    const verified = report.findings.filter((f) => f.verifiedPatch);
+    const verified = ordered.filter((f) => f.verifiedPatch);
     if (verified.length > 0) {
       lines.push("");
-      lines.push("#### Verified SQL fixes (proven inside PGlite)");
+      lines.push("#### Verified SQL fixes (tested against your schema)");
       for (const f of verified) {
         lines.push(`- \`${escapeMd(f.ruleId)}\` on \`${escapeMd(f.table)}\`:`);
         lines.push("```sql");
@@ -139,7 +157,7 @@ export function formatSarifReport(report: ProbeReport): string {
         tool: {
           driver: {
             name: "rls-check",
-            version: "0.4.0",
+            version: "0.4.2",
             informationUri: "https://github.com/gaussian-labs/rls-check",
           },
         },
