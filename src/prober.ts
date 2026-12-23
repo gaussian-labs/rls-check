@@ -382,6 +382,10 @@ function synthValue(
   }
   if (udt === "bool" || dt === "boolean") return false;
   if (udt === "int2" || udt === "int4" || udt === "int8" || dt === "integer" || dt === "bigint" || dt === "smallint") {
+    if (col.name.toLowerCase() === "id") {
+      const n = Number(seedTag);
+      if (Number.isInteger(n) && n >= 900) return n;
+    }
     return tenant === "a" ? 101 : 202;
   }
   if (udt === "numeric" || udt === "float4" || udt === "float8" || dt === "numeric" || dt === "double precision" || dt === "real") {
@@ -1223,6 +1227,41 @@ export async function runRlsCheckFromFiles(
             verifiedPatch,
           });
         }
+      }
+
+      // Probe 1b: anon INSERT (unauthenticated writes, e.g. `FOR INSERT WITH CHECK (true)` with no TO clause)
+      probesRun++;
+      const anonInsRow = buildRowData(t, USER_B_ID, ORG_B_ID, "b", "997");
+      const anonInsertProbe = async (): Promise<"allow" | "deny"> => {
+        await db.exec("SAVEPOINT rls_anon_ins;");
+        try {
+          const ph = anonInsRow.names.map((_, i) => `$${i + 1}`).join(", ");
+          const colSql = anonInsRow.names.map((n) => quoteIdent(n)).join(", ");
+          await db.query(`INSERT INTO ${t.ref} (${colSql}) VALUES (${ph});`, anonInsRow.vals);
+          await db.exec("ROLLBACK TO SAVEPOINT rls_anon_ins;");
+          return "allow";
+        } catch {
+          await db.exec("ROLLBACK TO SAVEPOINT rls_anon_ins;");
+          return "deny";
+        }
+      };
+      const anonIns = await execAsRole(db, "anon", { role: "anon" }, anonInsertProbe);
+      if (anonIns.ok && anonIns.value === "allow" && !isAnonAllowed) {
+        const patch = `REVOKE INSERT ON ${t.ref} FROM anon;`;
+        const verifiedPatch = await verifyRoleCheckAfterPatch(db, patch, "anon", { role: "anon" }, async () => {
+          return (await anonInsertProbe()) === "deny";
+        });
+        findings.push({
+          ruleId: "RLS-003",
+          severity: "CRITICAL",
+          table: tblKey,
+          file: loc.file,
+          line: loc.line,
+          title: `Unauthenticated \`anon\` role can INSERT rows into \`${tblKey}\``,
+          counterexample: `Role \`anon\` executed \`INSERT INTO ${tblKey} ...\` -> SUCCEEDED.`,
+          help: `Restrict the INSERT policy on \`${tblKey}\` to \`TO authenticated\` with an ownership \`WITH CHECK\` (or \`REVOKE INSERT ON ${tblKey} FROM anon\`).`,
+          verifiedPatch,
+        });
       }
 
       // Probe 2: SELECT (cross-tenant + positive own-row + live user_metadata spoof)

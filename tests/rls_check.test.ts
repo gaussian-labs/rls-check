@@ -695,3 +695,44 @@ test("mcp stdio server handles initialize, tools/list, get_snapshot_sql, and inl
   const checkPayload = JSON.parse(lines[3].result.content[0].text);
   assert.ok(checkPayload.findings.some((f: { ruleId: string }) => f.ruleId === "RLS-001"));
 });
+
+test("detects unauthenticated anon INSERT when FOR INSERT WITH CHECK (true) omits TO authenticated", async () => {
+  const report = await runRlsCheckFromFiles([
+    {
+      rel: "migrations/0001_anon_insert.sql",
+      content: `
+CREATE TABLE public.submissions (
+  id serial PRIMARY KEY,
+  user_id uuid DEFAULT auth.uid(),
+  body text
+);
+ALTER TABLE public.submissions ENABLE ROW LEVEL SECURITY;
+CREATE POLICY sel_own ON public.submissions FOR SELECT TO authenticated USING (user_id = (select auth.uid()));
+CREATE POLICY ins_any ON public.submissions FOR INSERT WITH CHECK (true);
+`,
+    },
+  ]);
+
+  const anonInsert = report.findings.find(
+    (f) => f.ruleId === "RLS-003" && f.table === "public.submissions" && f.title.includes("INSERT")
+  );
+  assert.ok(anonInsert, `expected RLS-003 anon INSERT finding, got ${JSON.stringify(report.findings)}`);
+  assert.ok(anonInsert.verifiedPatch?.includes("REVOKE INSERT"), `expected verified REVOKE INSERT patch, got ${anonInsert.verifiedPatch}`);
+
+  const clean = await runRlsCheckFromFiles([
+    {
+      rel: "migrations/0001_auth_insert.sql",
+      content: `
+CREATE TABLE public.submissions (
+  id serial PRIMARY KEY,
+  user_id uuid NOT NULL DEFAULT auth.uid(),
+  body text
+);
+ALTER TABLE public.submissions ENABLE ROW LEVEL SECURITY;
+CREATE POLICY sel_own ON public.submissions FOR SELECT TO authenticated USING (user_id = (select auth.uid()));
+CREATE POLICY ins_own ON public.submissions FOR INSERT TO authenticated WITH CHECK (user_id = (select auth.uid()));
+`,
+    },
+  ]);
+  assert.equal(clean.findings.length, 0, `expected 0 findings on hardened schema, got ${JSON.stringify(clean.findings)}`);
+});
