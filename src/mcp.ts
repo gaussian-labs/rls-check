@@ -164,7 +164,7 @@ export async function runMcpStdioServer(): Promise<void> {
           result: {
             protocolVersion: "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "rls-check-cli", version: "0.4.2" },
+            serverInfo: { name: "rls-check-cli", version: "0.4.3" },
           },
         });
       } else if (req.method === "tools/list") {

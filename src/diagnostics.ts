@@ -157,7 +157,7 @@ export function formatSarifReport(report: ProbeReport): string {
         tool: {
           driver: {
             name: "rls-check",
-            version: "0.4.2",
+            version: "0.4.3",
             informationUri: "https://github.com/gaussian-labs/rls-check",
           },
         },
