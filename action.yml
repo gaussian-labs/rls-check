@@ -26,4 +26,4 @@ runs:
         if [ -n "${{ inputs.config }}" ]; then
           ARGS="$ARGS --config ${{ inputs.config }}"
         fi
-        npx --yes rls-check@0.2.0 $ARGS
+        npx --yes rls-check-cli@0.4.3 $ARGS
