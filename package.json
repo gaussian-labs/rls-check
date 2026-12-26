@@ -7,6 +7,14 @@
   "bin": {
     "rls-check": "dist/src/cli.js"
   },
+  "exports": {
+    "./contract": "./dist/src/contract.js",
+    "./config": "./dist/src/config.js",
+    "./prober": "./dist/src/prober.js",
+    "./snapshot": "./dist/src/snapshot.js",
+    "./diagnostics": "./dist/src/diagnostics.js",
+    "./mcp": "./dist/src/mcp.js"
+  },
   "scripts": {
     "build": "tsc",
     "prepare": "npm run build",

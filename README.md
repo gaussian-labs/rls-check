@@ -41,7 +41,7 @@ Tools: `check_rls_sql` / `check_rls`, `check_rls_snapshot`, `diff_rls_contract`,
 
 ---
 
-## What It Checks (`v0.4.2`)
+## What It Checks (`v0.4.3`)
 
 - **`RLS-001` (`CRITICAL`):** RLS disabled on an exposed table
 - **`RLS-002` (`HIGH`):** `SECURITY DEFINER` function missing `SET search_path`
