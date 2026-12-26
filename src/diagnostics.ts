@@ -58,6 +58,12 @@ export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = 
   }
 
   if (report.findings.length === 0) {
+    if (report.replayStatus === "partial" && report.tablesChecked === 0) {
+      lines.push(
+        `RLS Check Incomplete: all migrations failed to replay (0 table(s), ${report.probesRun} probe(s) in ${report.elapsedMs}ms)`
+      );
+      return lines.join("\n");
+    }
     lines.push(
       `RLS Matrix Passed (${report.tablesChecked} table(s), ${report.probesRun} adversarial probe(s) in ${report.elapsedMs}ms)`
     );

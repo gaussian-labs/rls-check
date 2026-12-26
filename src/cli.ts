@@ -210,7 +210,8 @@ async function main() {
 
   const blockingSeverities = blockingSeveritySet(cfg.failOn);
   const hasBlocking = report.findings.some((f) => blockingSeverities.has(f.severity));
-  process.exit(hasBlocking ? 1 : 0);
+  const emptyPartialFailure = report.replayStatus === "partial" && report.tablesChecked === 0;
+  process.exit(hasBlocking || emptyPartialFailure ? 1 : 0);
 }
 
 main().catch((err) => {

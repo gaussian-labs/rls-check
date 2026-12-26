@@ -322,7 +322,8 @@ const INDEX_CONCURRENTLY_STMT_RE = new RegExp(
 
 export function preprocessMigrationSQL(rawSql: string): { sql: string; warnings: string[] } {
   const warnings: string[] = [];
-  const out = splitSqlStatements(rawSql).map((stmt) => {
+  const cleaned = rawSql.replace(/^\uFEFF/, "");
+  const out = splitSqlStatements(cleaned).map((stmt) => {
     const extMatch = stmt.match(UNSUPPORTED_EXT_STMT_RE);
     if (extMatch) {
       warnings.push(`Stubbed unsupported PGlite extension '${extMatch[1]}'`);

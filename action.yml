@@ -21,9 +21,13 @@ runs:
         node-version: "22"
     - name: Run rls-check
       shell: bash
+      env:
+        RLS_MIGRATIONS_DIR: ${{ inputs.migrations-dir }}
+        RLS_FORMAT: ${{ inputs.format }}
+        RLS_CONFIG: ${{ inputs.config }}
       run: |
-        ARGS="${{ inputs.migrations-dir }} --format ${{ inputs.format }}"
-        if [ -n "${{ inputs.config }}" ]; then
-          ARGS="$ARGS --config ${{ inputs.config }}"
+        ARGS=("$RLS_MIGRATIONS_DIR" "--format" "$RLS_FORMAT")
+        if [ -n "$RLS_CONFIG" ]; then
+          ARGS+=("--config" "$RLS_CONFIG")
         fi
-        npx --yes rls-check-cli@0.4.3 $ARGS
+        npx --yes rls-check-cli@0.4.3 "${ARGS[@]}"
