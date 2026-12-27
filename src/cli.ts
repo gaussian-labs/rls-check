@@ -184,7 +184,11 @@ async function main() {
     const accepted = new Set(baseContract.acceptedFindings || []);
     const blockingSeverities = blockingSeveritySet(cfg.failOn);
     const unacceptedFindings = report.findings.filter(
-      (f) => blockingSeverities.has(f.severity) && !accepted.has(`${f.ruleId}:${f.table}`)
+      (f) =>
+        f.category !== "performance" &&
+        f.ruleId !== "RLS-012" &&
+        blockingSeverities.has(f.severity) &&
+        !accepted.has(`${f.ruleId}:${f.table}`)
     );
     const hasWidening = drifts.some((d) => d.kind === "widening");
 
@@ -209,7 +213,9 @@ async function main() {
   }
 
   const blockingSeverities = blockingSeveritySet(cfg.failOn);
-  const hasBlocking = report.findings.some((f) => blockingSeverities.has(f.severity));
+  const hasBlocking = report.findings.some(
+    (f) => f.category !== "performance" && f.ruleId !== "RLS-012" && blockingSeverities.has(f.severity)
+  );
   const emptyPartialFailure = report.replayStatus === "partial" && report.tablesChecked === 0;
   process.exit(hasBlocking || emptyPartialFailure ? 1 : 0);
 }

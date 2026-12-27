@@ -15,7 +15,12 @@ const SEV_RANK: Record<string, number> = {
   CRITICAL: 0,
   HIGH: 1,
   MEDIUM: 2,
+  LOW: 3,
 };
+
+function isPerfFinding(f: { ruleId: string; category?: string }): boolean {
+  return f.category === "performance" || f.ruleId === "RLS-012";
+}
 
 export function sortFindingsBySeverity<T extends { severity: string; ruleId: string; table: string }>(
   findings: T[]
@@ -57,7 +62,10 @@ export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = 
     lines.push("");
   }
 
-  if (report.findings.length === 0) {
+  const securityFindings = report.findings.filter((f) => !isPerfFinding(f));
+  const perfFindings = report.findings.filter((f) => isPerfFinding(f));
+
+  if (securityFindings.length === 0 && perfFindings.length === 0) {
     if (report.replayStatus === "partial" && report.tablesChecked === 0) {
       lines.push(
         `RLS Check Incomplete: all migrations failed to replay (0 table(s), ${report.probesRun} probe(s) in ${report.elapsedMs}ms)`
@@ -70,8 +78,9 @@ export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = 
     return lines.join("\n");
   }
 
-  for (const f of sortFindingsBySeverity(report.findings)) {
-    lines.push(`${f.severity === "CRITICAL" || f.severity === "HIGH" ? "ERROR" : "WARN"}[${f.ruleId}] ${f.title}`);
+  for (const f of sortFindingsBySeverity(securityFindings)) {
+    const tag = f.severity === "CRITICAL" || f.severity === "HIGH" ? "ERROR" : f.severity === "MEDIUM" ? "WARN" : "INFO";
+    lines.push(`${tag}[${f.ruleId}] ${f.title}`);
     lines.push(`  --> ${f.file}:${f.line}`);
     lines.push(`  | Counterexample: ${f.counterexample}`);
     lines.push(`  = help: ${f.help}`);
@@ -84,9 +93,24 @@ export function formatTextReport(report: ProbeReport, drifts: ContractDrift[] = 
     lines.push("");
   }
 
-  lines.push(
-    `Found ${report.findings.length} RLS issue(s) across ${report.tablesChecked} table(s) (${report.probesRun} probes in ${report.elapsedMs}ms).`
-  );
+  if (perfFindings.length > 0) {
+    const perfTables = new Set(perfFindings.map((f) => f.table));
+    lines.push(
+      `PERF[RLS-012] ${perfFindings.length} policy(ies) across ${perfTables.size} table(s) evaluate auth.uid()/auth.jwt()/auth.role() per row.`
+    );
+    lines.push(`  = help: Wrap as (select auth.uid()) so Postgres caches caller identity in a query initPlan.`);
+    lines.push("");
+  }
+
+  if (securityFindings.length === 0) {
+    lines.push(
+      `RLS Matrix Passed (${report.tablesChecked} table(s), ${report.probesRun} adversarial probe(s) in ${report.elapsedMs}ms; ${perfFindings.length} perf advisory(ies)).`
+    );
+  } else {
+    lines.push(
+      `Found ${securityFindings.length} RLS security issue(s)${perfFindings.length > 0 ? ` (+ ${perfFindings.length} perf advisory(ies))` : ""} across ${report.tablesChecked} table(s) (${report.probesRun} probes in ${report.elapsedMs}ms).`
+    );
+  }
   return lines.join("\n");
 }
 
@@ -94,10 +118,20 @@ export function formatMarkdownReport(report: ProbeReport, drifts: ContractDrift[
   const lines: string[] = [];
   const widenings = drifts.filter((d) => d.kind === "widening");
 
-  if (report.findings.length === 0 && widenings.length === 0) {
+  const securityFindings = report.findings.filter((f) => !isPerfFinding(f));
+  const perfFindings = report.findings.filter((f) => isPerfFinding(f));
+
+  if (securityFindings.length === 0 && widenings.length === 0) {
     lines.push(
       `### rls-check passed (${report.tablesChecked} table(s), ${report.probesRun} probes in ${report.elapsedMs}ms)`
     );
+    if (perfFindings.length > 0) {
+      const perfTables = new Set(perfFindings.map((f) => f.table));
+      lines.push("");
+      lines.push(
+        `> **Performance advisory (\`RLS-012\`):** ${perfFindings.length} policy(ies) across ${perfTables.size} table(s) call \`auth.uid()\`/\`auth.jwt()\`/\`auth.role()\` per row. Wrap as \`(select auth.uid())\` for initPlan caching.`
+      );
+    }
     if (drifts.length > 0) {
       lines.push("");
       lines.push("Contract updates:");
@@ -109,7 +143,7 @@ export function formatMarkdownReport(report: ProbeReport, drifts: ContractDrift[
   }
 
   lines.push(
-    `### rls-check found ${report.findings.length} issue(s) and ${widenings.length} contract widening(s)`
+    `### rls-check found ${securityFindings.length} security issue(s) and ${widenings.length} contract widening(s)`
   );
   lines.push("");
 
@@ -128,8 +162,8 @@ export function formatMarkdownReport(report: ProbeReport, drifts: ContractDrift[
     lines.push("");
   }
 
-  if (report.findings.length > 0) {
-    const ordered = sortFindingsBySeverity(report.findings);
+  if (securityFindings.length > 0) {
+    const ordered = sortFindingsBySeverity(securityFindings);
     lines.push("| Severity | Rule | Target | Location | Fix |");
     lines.push("| :--- | :--- | :--- | :--- | :--- |");
     for (const f of ordered) {
@@ -151,6 +185,14 @@ export function formatMarkdownReport(report: ProbeReport, drifts: ContractDrift[
     }
   }
 
+  if (perfFindings.length > 0) {
+    const perfTables = new Set(perfFindings.map((f) => f.table));
+    lines.push("");
+    lines.push(
+      `> **Performance advisory (\`RLS-012\`):** ${perfFindings.length} policy(ies) across ${perfTables.size} table(s) evaluate \`auth.uid()\`/\`auth.jwt()\`/\`auth.role()\` per row. Wrap as \`(select auth.uid())\` for initPlan caching.`
+    );
+  }
+
   return lines.join("\n");
 }
 
@@ -169,7 +211,7 @@ export function formatSarifReport(report: ProbeReport): string {
         },
         results: report.findings.map((f) => ({
           ruleId: f.ruleId,
-          level: f.severity === "MEDIUM" ? "warning" : "error",
+          level: isPerfFinding(f) || f.severity === "LOW" ? "note" : f.severity === "MEDIUM" ? "warning" : "error",
           message: {
             text: `${f.title}. Counterexample: ${f.counterexample} Fix: ${f.help}`,
           },

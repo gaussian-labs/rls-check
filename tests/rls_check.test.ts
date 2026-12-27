@@ -594,7 +594,7 @@ CREATE POLICY fast_sel ON public.fast_tbl FOR SELECT TO authenticated USING (use
     },
   ]);
   const r012 = perfReport.findings.filter((f) => f.ruleId === "RLS-012");
-  assert.ok(r012.some((f) => f.table === "public.slow_tbl" && f.severity === "MEDIUM"), "expected RLS-012 on slow_tbl");
+  assert.ok(r012.some((f) => f.table === "public.slow_tbl" && f.severity === "LOW" && f.category === "performance"), "expected RLS-012 on slow_tbl");
   assert.ok(!r012.some((f) => f.table === "public.fast_tbl"), "did not expect RLS-012 on fast_tbl");
 
   // 2. Snapshot SQL is strictly metadata-only (no user table SELECT *)

@@ -22,7 +22,9 @@ import {
 import { verifyPatchInSavepoint, verifyRoleCheckAfterPatch } from "./patcher.js";
 import { preprocessMigrationSQL, SUPABASE_BOOTSTRAP_SQL } from "./stubber.js";
 
-export type Severity = "CRITICAL" | "HIGH" | "MEDIUM";
+export type Severity = "CRITICAL" | "HIGH" | "MEDIUM" | "LOW";
+
+export type FindingCategory = "security" | "performance";
 
 export interface MigrationFile {
   rel: string;
@@ -37,6 +39,7 @@ export interface FailedMigration {
 export interface RlsFinding {
   ruleId: string;
   severity: Severity;
+  category?: FindingCategory;
   table: string;
   file: string;
   line: number;
@@ -547,11 +550,53 @@ export async function runRlsCheckFromFiles(
     await db.exec(STATEMENT_TIMEOUT_SQL);
 
     const replayStatus: "complete" | "partial" = failedMigrations.length === 0 ? "complete" : "partial";
-    const authBearingIds = new Set<string>();
+    const RLS011_IGNORED_IDS = new Set([
+      "auth",
+      "uid",
+      "jwt",
+      "role",
+      "email",
+      "public",
+      "storage",
+      "objects",
+      "select",
+      "from",
+      "where",
+      "exists",
+      "and",
+      "or",
+      "not",
+      "in",
+      "is",
+      "null",
+      "true",
+      "false",
+      "text",
+      "type",
+      "payload",
+      "current_setting",
+      "raw_app_meta_data",
+      "raw_user_meta_data",
+      "app_metadata",
+      "user_metadata",
+      "auth_uid",
+      "coalesce",
+      "nullif",
+    ]);
+    const isNonExposedSchema = (nspname: string): boolean => {
+      const s = nspname.toLowerCase();
+      return s === "private" || s.endsWith("_private") || s.startsWith("private_");
+    };
+    const hasCapabilityTokenParam = (args: string): boolean =>
+      /\b(?:p_)?(?:[a-z0-9_]*_)?(?:token|token_hash|device_token|share_token|reset_token|api_key|invite_code|access_code|secret)(?:_[a-z0-9_]*)?\b/i.test(
+        args
+      );
+    const authBearingIdsByTable = new Map<string, Set<string>>();
     const activePolicyExprs: string[] = [];
 
     // Pre-read pg_policies so RLS-008 knows which functions are active RLS helpers
-    // and RLS-011 collects ONLY policy-referenced columns (never noisy function-body identifiers)
+    // and RLS-011 collects ONLY policy-referenced columns scoped strictly per table
+    // (never leaking storage.objects.name or auth.uid() across unrelated tables)
     const userMetaStaticFound = new Set<string>();
     const polRes = await db.query<{
       schemaname: string;
@@ -574,8 +619,55 @@ export async function runRlsCheckFromFiles(
     for (const p of polRes.rows) {
       const expr = `${p.qual || ""} ${p.with_check || ""}`;
       activePolicyExprs.push(expr);
+      if (p.schemaname === "storage") continue;
+      const cleaned = stripPgCommentsAndStrings(expr).toLowerCase();
+      const addIdForTable = (tblKeyLower: string, id: string) => {
+        if (!id || RLS011_IGNORED_IDS.has(id)) return;
+        let ids = authBearingIdsByTable.get(tblKeyLower);
+        if (!ids) {
+          ids = new Set<string>();
+          authBearingIdsByTable.set(tblKeyLower, ids);
+        }
+        ids.add(id);
+      };
+      const ownKey = schemaKey(p.schemaname, p.tablename).toLowerCase();
       for (const id of extractIdentifiers(expr)) {
-        authBearingIds.add(id);
+        addIdForTable(ownKey, id);
+      }
+      // Track alias -> schema.table from FROM/JOIN clauses so cross-table policy checks
+      // (e.g., app.billing checking public.profiles p WHERE p.plan_level = 'pro') attribute
+      // p.plan_level accurately to public.profiles without leaking globally.
+      const aliasToTables = new Map<string, string[]>();
+      const addAlias = (key: string, refKey: string) => {
+        const list = aliasToTables.get(key) || [];
+        if (!list.includes(refKey)) list.push(refKey);
+        aliasToTables.set(key, list);
+      };
+      const fromRe = /\b(?:from|join)\s+(?:([a-z_][a-z0-9_]*)\.)?([a-z_][a-z0-9_]*)(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*))?/gi;
+      for (const m of cleaned.matchAll(fromRe)) {
+        const refTable = m[2];
+        const alias = m[3];
+        if (!refTable || ["select", "unnest", "lateral", "jsonb_array_elements"].includes(refTable)) continue;
+        // Postgres deparses search_path schemas (notably `public`) out of pg_policies.qual
+        const refSchemas = m[1] ? [m[1]] : Array.from(new Set([p.schemaname.toLowerCase(), "public"]));
+        for (const rs of refSchemas) {
+          const refKey = `${rs}.${refTable}`;
+          addAlias(refTable, refKey);
+          if (alias && !["where", "on", "join", "inner", "left", "right", "full", "cross", "and", "or", "group", "order", "limit", "using"].includes(alias)) {
+            addAlias(alias, refKey);
+          }
+        }
+      }
+      if (aliasToTables.size > 0) {
+        const qualColRe = /\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b/gi;
+        for (const m of cleaned.matchAll(qualColRe)) {
+          const targetTbls = aliasToTables.get(m[1]);
+          if (targetTbls) {
+            for (const targetTbl of targetTbls) {
+              addIdForTable(targetTbl, m[2]);
+            }
+          }
+        }
       }
     }
     const allPolicySql = activePolicyExprs.join("\n").toLowerCase();
@@ -684,31 +776,56 @@ export async function runRlsCheckFromFiles(
 
       if ((fn.anon_exec || fn.auth_exec) && !checksAuth) {
         const isAnon = fn.anon_exec;
+        const nonExposed = isNonExposedSchema(fn.nspname);
+        const tokenGated = hasCapabilityTokenParam(fn.args || "");
+        const severity: Severity = nonExposed
+          ? "LOW"
+          : usedInPolicy || tokenGated
+            ? "MEDIUM"
+            : isAnon
+              ? "CRITICAL"
+              : "HIGH";
         const patch = `REVOKE EXECUTE ON ${fnType} ${sigRef} FROM PUBLIC, anon, authenticated;`;
-        // Never emit a REVOKE patch if an active RLS policy depends on calling this helper
-        const verifiedPatch = usedInPolicy
-          ? undefined
-          : await verifyPatchInSavepoint(db, patch, async () => {
-              const check = await db.query<{ anon_e: boolean; auth_e: boolean }>(
-                `SELECT has_function_privilege('anon', $1, 'EXECUTE') AS anon_e,
-                        has_function_privilege('authenticated', $1, 'EXECUTE') AS auth_e;`,
-                [fn.oid]
-              );
-              return !check.rows[0]?.anon_e && !check.rows[0]?.auth_e;
-            });
+        // Never emit a REVOKE patch if an active RLS policy depends on calling this helper or it's token-gated
+        const verifiedPatch =
+          usedInPolicy || tokenGated || nonExposed
+            ? undefined
+            : await verifyPatchInSavepoint(db, patch, async () => {
+                const check = await db.query<{ anon_e: boolean; auth_e: boolean }>(
+                  `SELECT has_function_privilege('anon', $1, 'EXECUTE') AS anon_e,
+                          has_function_privilege('authenticated', $1, 'EXECUTE') AS auth_e;`,
+                  [fn.oid]
+                );
+                return !check.rows[0]?.anon_e && !check.rows[0]?.auth_e;
+              });
+        const counterexample = nonExposed
+          ? `Schema \`${fn.nspname}\` is not exposed by PostgREST by default — verify it is not listed in \`supabase/config.toml\` \`db.schemas\`.`
+          : tokenGated
+            ? `Function accepts a capability-token parameter and is callable by \`${isAnon ? "anon" : "authenticated"}\` without an \`auth.uid()\` guard.`
+            : isAnon
+              ? "Function runs with creator privileges and is callable by unauthenticated `anon` (no `auth.uid()`/`auth.jwt()` check found after stripping comments/strings)."
+              : "Function runs with creator privileges and is callable by any `authenticated` user without verifying caller identity.";
+        const help = nonExposed
+          ? `Confirm schema \`${fn.nspname}\` is omitted from PostgREST exposed schemas, or run \`REVOKE EXECUTE ON ${fnType} ${sigKey} FROM PUBLIC, anon, authenticated;\` as defense in depth.`
+          : usedInPolicy
+            ? `This function is referenced by an active RLS policy — do NOT revoke EXECUTE blindly; scope it to check \`auth.uid()\` internally.`
+            : tokenGated
+              ? `Ensure the token parameter is cryptographically random, stored hashed (e.g., SHA-256), and rate-limited — or add an \`auth.uid()\` guard.`
+              : `Run \`REVOKE EXECUTE ON ${fnType} ${sigKey} FROM PUBLIC, anon, authenticated;\` or add an explicit \`auth.uid()\` guard.`;
         findings.push({
           ruleId: "RLS-008",
-          severity: isAnon ? (usedInPolicy ? "MEDIUM" : "CRITICAL") : usedInPolicy ? "MEDIUM" : "HIGH",
+          severity,
+          category: "security",
           table: sigKey,
           file: loc.file,
           line: loc.line,
-          title: `SECURITY DEFINER RPC \`${sigKey}\` is executable by \`${isAnon ? "anon" : "authenticated"}\` without an auth guard`,
-          counterexample: isAnon
-            ? "Function runs with creator privileges and is callable by unauthenticated `anon` (no `auth.uid()`/`auth.jwt()` check found after stripping comments/strings)."
-            : "Function runs with creator privileges and is callable by any `authenticated` user without verifying caller identity.",
-          help: usedInPolicy
-            ? `This function is referenced by an active RLS policy — do NOT revoke EXECUTE blindly; scope it to check \`auth.uid()\` internally.`
-            : `Run \`REVOKE EXECUTE ON ${fnType} ${sigKey} FROM PUBLIC, anon, authenticated;\` or add an explicit \`auth.uid()\` guard.`,
+          title: nonExposed
+            ? `SECURITY DEFINER RPC \`${sigKey}\` in non-exposed schema lacks auth guard`
+            : tokenGated
+              ? `Token-gated SECURITY DEFINER RPC \`${sigKey}\` is callable by \`${isAnon ? "anon" : "authenticated"}\``
+              : `SECURITY DEFINER RPC \`${sigKey}\` is executable by \`${isAnon ? "anon" : "authenticated"}\` without an auth guard`,
+          counterexample,
+          help,
           verifiedPatch,
         });
       }
@@ -854,7 +971,7 @@ export async function runRlsCheckFromFiles(
         });
       }
 
-      // RLS-012 (advisory MEDIUM): Detect un-wrapped auth.uid() / auth.jwt() / auth.role() calls that prevent Postgres initPlan caching
+      // RLS-012 (performance advisory): Detect un-wrapped auth.uid() / auth.jwt() / auth.role() calls that prevent Postgres initPlan caching
       const cleanedExpr = stripPgCommentsAndStrings(expr);
       const unwrappedAuthRe = /(?<!select\s+)\bauth\.(uid|jwt|role|email)\s*\(\s*\)/gi;
       const unwrappedMatch = cleanedExpr.match(unwrappedAuthRe);
@@ -863,7 +980,8 @@ export async function runRlsCheckFromFiles(
         const fnName = unwrappedMatch[0].replace(/\s+/g, "");
         findings.push({
           ruleId: "RLS-012",
-          severity: "MEDIUM",
+          severity: "LOW",
+          category: "performance",
           table: schemaKey(p.schemaname, p.tablename),
           file: loc.file,
           line: loc.line,
@@ -1529,12 +1647,13 @@ export async function runRlsCheckFromFiles(
       }
 
       // Probe 5 (RLS-011): Semantic self-row column escalation
-      // Only test columns actually referenced in pg_policies or SECURITY DEFINER bodies (zero name guessing)
-      if (pkCol && authUpdateLevel === "own_row") {
+      // Only test columns actually referenced in THIS table's pg_policies (zero cross-table or name guessing)
+      const tableAuthBearingIds = authBearingIdsByTable.get(tblKey.toLowerCase()) || new Set<string>();
+      if (pkCol && authUpdateLevel === "own_row" && tableAuthBearingIds.size > 0) {
         for (const col of cols) {
           if (col.name === pkCol || col.name === ownerCol) continue;
           if (!col.authCanUpdate) continue;
-          if (!authBearingIds.has(col.name.toLowerCase())) continue;
+          if (!tableAuthBearingIds.has(col.name.toLowerCase())) continue;
           const altVal = synthAlternateValue(col, enumMap);
           if (altVal === undefined) continue;
 
@@ -1559,7 +1678,7 @@ export async function runRlsCheckFromFiles(
                   !/(^|_)(created_at|updated_at|imported_at|deleted_at)$/i.test(c.name) &&
                   c.authCanUpdate &&
                   !selfEscalationCols.includes(c.name) &&
-                  !authBearingIds.has(c.name.toLowerCase())
+                  !tableAuthBearingIds.has(c.name.toLowerCase())
               )
               .map((c) => quoteIdent(c.name));
             const patch =
