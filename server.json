@@ -28,7 +28,7 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://rls-check-app-135010851380.us-central1.run.app/mcp"
+      "url": "https://mcp.gaussianlabs.dev/mcp"
     }
   ]
 }

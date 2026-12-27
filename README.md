@@ -2,7 +2,7 @@
 
 Catch Postgres & Supabase Row-Level Security (RLS) leaks before they merge.
 
-**[Install 1-Click GitHub App (Free)](https://github.com/apps/rls-check)** · **[Live Landing Page](https://rls-check-app-135010851380.us-central1.run.app)** · **[npm `rls-check-cli`](https://www.npmjs.com/package/rls-check-cli)**
+**[Install 1-Click GitHub App (Free)](https://github.com/apps/rls-check)** · **[Live Landing Page](https://mcp.gaussianlabs.dev)** · **[npm `rls-check-cli`](https://www.npmjs.com/package/rls-check-cli)**
 
 Runs real Postgres in memory (no Docker, no database password, zero SQL stored). It replays your migrations in about a second, tests whether a logged-out visitor or another customer can read, edit, or delete data they shouldn't, and **tests its own SQL fix against your schema** before suggesting it.
 
@@ -22,7 +22,7 @@ Findings are always sorted **`CRITICAL` → `HIGH` → `MEDIUM`** so real leaks 
 
 **Web Connectors (ChatGPT & Claude.ai — zero install):**
 ```
-https://rls-check-app-135010851380.us-central1.run.app/mcp
+https://mcp.gaussianlabs.dev/mcp
 ```
 
 **Local `stdio` (Cursor / Claude Code / Windsurf):**
