@@ -6,6 +6,18 @@ import { diffContracts, readContract, writeContract } from "./contract.js";
 import { formatMarkdownReport, formatSarifReport, formatTextReport } from "./diagnostics.js";
 import { runMcpStdioServer } from "./mcp.js";
 import { runRlsCheck, runRlsCheckFromFiles } from "./prober.js";
+import {
+  buildProofPayload,
+  canonicalJson,
+  generateProofKeypair,
+  hashReceipt,
+  sha256Hex,
+  signProof,
+  verifyProof,
+  type ProofKeypair,
+  type ProofReceipt,
+  type ProofTrustTier,
+} from "./proof.js";
 import { SNAPSHOT_EXPORT_SQL, snapshotToMigrationSql, type SnapshotSchema } from "./snapshot.js";
 
 function findMigrationsDir(explicitDir?: string): string {
@@ -69,6 +81,9 @@ async function main() {
         "  rls-check [migrations-dir] [--snapshot schema.json] [--format text|json|sarif|markdown] [--config rls.toml]",
         "  rls-check contract [migrations-dir] [--snapshot schema.json] [--write [rls.contract.json]] [--accept-existing] [--config rls.toml]",
         "  rls-check diff [migrations-dir] [--snapshot schema.json] [--base rls.contract.json] [--format text|json|markdown] [--config rls.toml]",
+        "  rls-check prove [migrations-dir] [--base rls.contract.json] [--key proof-key.json] [--write rls.proof.json] [--repo owner/name] [--base-sha SHA] [--head-sha SHA] [--prev prev.proof.json] [--config rls.toml]",
+        "  rls-check verify <rls.proof.json> [--pubkey <spki-b64>] [--require-tier local-self-signed|ci-attested|independent-witness] [--require-pass] [--prev prev.proof.json]",
+        "  rls-check keygen [--out proof-key.json] [--key-id ID]",
         "  rls-check snapshot-sql",
         "  rls-check mcp",
         "  rls-check init [--dir .]",
@@ -94,7 +109,61 @@ async function main() {
     process.exit(0);
   }
 
-  const subcommand = args[0] === "contract" || args[0] === "diff" ? args[0] : "check";
+  if (args[0] === "keygen") {
+    let outPath: string | undefined;
+    let keyId: string | undefined;
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === "--out" && args[i + 1]) outPath = args[++i];
+      else if (args[i] === "--key-id" && args[i + 1]) keyId = args[++i];
+    }
+    const kp = generateProofKeypair(keyId);
+    if (outPath) {
+      writeFileSync(path.resolve(outPath), JSON.stringify(kp, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+      console.log(`Wrote Ed25519 keypair (${kp.keyId}) to ${outPath}`);
+      console.log(`Public key (SPKI b64): ${kp.publicKeySpkiB64}`);
+    } else {
+      console.log(JSON.stringify(kp, null, 2));
+    }
+    process.exit(0);
+  }
+
+  if (args[0] === "verify") {
+    const receiptArg = args[1];
+    if (!receiptArg || receiptArg.startsWith("-")) {
+      throw new Error("Usage: rls-check verify <rls.proof.json> [--pubkey B64] [--require-tier TIER] [--require-pass] [--prev PREV.json]");
+    }
+    let pubkey: string | undefined;
+    let requireTier: ProofTrustTier | undefined;
+    let requirePass = false;
+    let prevPath: string | undefined;
+    for (let i = 2; i < args.length; i++) {
+      if (args[i] === "--pubkey" && args[i + 1]) pubkey = args[++i];
+      else if (args[i] === "--require-tier" && args[i + 1]) requireTier = args[++i] as ProofTrustTier;
+      else if (args[i] === "--require-pass") requirePass = true;
+      else if (args[i] === "--prev" && args[i + 1]) prevPath = args[++i];
+    }
+    const receipt = JSON.parse(readFileSync(path.resolve(receiptArg), "utf8"));
+    let expectedPrevReceiptHash: string | undefined;
+    if (prevPath) {
+      const prevReceipt = JSON.parse(readFileSync(path.resolve(prevPath), "utf8")) as ProofReceipt;
+      expectedPrevReceiptHash = hashReceipt(prevReceipt);
+    }
+    const res = verifyProof(receipt, {
+      pinnedPublicKeySpkiB64: pubkey,
+      requireTier,
+      requirePass,
+      expectedPrevReceiptHash,
+    });
+    if (res.valid) {
+      console.log(`VALID gl-proof/v1 receipt (verdict=${res.verdict}, tier=${res.trustTier}, key=${res.keyId})`);
+      process.exit(0);
+    }
+    console.error(`INVALID gl-proof/v1 receipt:`);
+    for (const e of res.errors) console.error(`  - ${e}`);
+    process.exit(1);
+  }
+
+  const subcommand = args[0] === "contract" || args[0] === "diff" || args[0] === "prove" ? args[0] : "check";
   const rest = subcommand === "check" ? args : args.slice(1);
 
   let format = "text";
@@ -102,9 +171,15 @@ async function main() {
   let dirArg: string | undefined;
   let basePath = "rls.contract.json";
   let writeFlag = false;
-  let writePath = "rls.contract.json";
+  let writePath = subcommand === "prove" ? "rls.proof.json" : "rls.contract.json";
   let acceptExisting = false;
   let snapshotPath: string | undefined;
+  let keyPath: string | undefined;
+  let repoArg: string | null = null;
+  let baseSha: string | null = null;
+  let headSha: string | null = null;
+  let prevProofPath: string | undefined;
+  let tierArg: ProofTrustTier = "local-self-signed";
 
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -116,6 +191,18 @@ async function main() {
       basePath = rest[++i];
     } else if (a === "--snapshot" && rest[i + 1]) {
       snapshotPath = rest[++i];
+    } else if (a === "--key" && rest[i + 1]) {
+      keyPath = rest[++i];
+    } else if (a === "--repo" && rest[i + 1]) {
+      repoArg = rest[++i];
+    } else if (a === "--base-sha" && rest[i + 1]) {
+      baseSha = rest[++i];
+    } else if (a === "--head-sha" && rest[i + 1]) {
+      headSha = rest[++i];
+    } else if (a === "--prev" && rest[i + 1]) {
+      prevProofPath = rest[++i];
+    } else if (a === "--tier" && rest[i + 1]) {
+      tierArg = rest[++i] as ProofTrustTier;
     } else if (a === "--write") {
       writeFlag = true;
       if (rest[i + 1] && !rest[i + 1].startsWith("-")) {
@@ -127,6 +214,8 @@ async function main() {
       dirArg = a;
     }
   }
+
+  const issuedAt = new Date().toISOString();
 
   const cfg = snapshotPath ? loadRlsConfig(".", configPath) : loadRlsConfig(findMigrationsDir(dirArg), configPath);
   const report = snapshotPath
@@ -172,6 +261,53 @@ async function main() {
     }
     console.log(JSON.stringify(report.contract, null, 2));
     process.exit(0);
+  }
+
+  if (subcommand === "prove") {
+    const completedAt = new Date().toISOString();
+    const absBase = path.resolve(basePath);
+    const hasBase = existsSync(absBase);
+    const baseContract = hasBase ? readContract(absBase) : null;
+    const drifts = baseContract ? diffContracts(baseContract, report.contract) : [];
+    const kp: ProofKeypair = keyPath
+      ? (JSON.parse(readFileSync(path.resolve(keyPath), "utf8")) as ProofKeypair)
+      : generateProofKeypair();
+    const prevReceiptHash =
+      prevProofPath && existsSync(path.resolve(prevProofPath))
+        ? hashReceipt(JSON.parse(readFileSync(path.resolve(prevProofPath), "utf8")) as ProofReceipt)
+        : null;
+    const diffHash = sha256Hex(canonicalJson({ contract: report.contract, failed: report.failedMigrations }));
+    const policyVersion = sha256Hex(
+      canonicalJson({
+        anonAllowed: cfg.anonAllowed,
+        ignoreTables: cfg.ignoreTables,
+        failOn: cfg.failOn,
+        acceptedFindings: baseContract?.acceptedFindings || [],
+      })
+    );
+    const payload = buildProofPayload(report, {
+      adapterVersion: "0.5.0",
+      trustTier: tierArg,
+      subject: { repo: repoArg, base_sha: baseSha, head_sha: headSha },
+      preStateContract: baseContract,
+      diffHash,
+      policyVersion,
+      failOn: cfg.failOn,
+      acceptedFindings: baseContract?.acceptedFindings || [],
+      drifts,
+      blockingSeverities: blockingSeveritySet(cfg.failOn),
+      issuedAt,
+      completedAt,
+      prevReceiptHash,
+    });
+    const receipt = signProof(payload, kp);
+    if (writeFlag) {
+      writeFileSync(path.resolve(writePath), JSON.stringify(receipt, null, 2) + "\n", "utf8");
+      console.log(`Wrote gl-proof/v1 receipt (${receipt.verdict}, ${receipt.trust_tier}) to ${writePath}`);
+    } else {
+      console.log(JSON.stringify(receipt, null, 2));
+    }
+    process.exit(receipt.verdict === "PASS" ? 0 : 1);
   }
 
   if (subcommand === "diff") {

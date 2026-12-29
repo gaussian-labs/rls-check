@@ -1,7 +1,7 @@
 {
   "name": "rls-check-cli",
   "mcpName": "io.github.gaussian-labs/rls-check",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Sub-second PGlite WASM borrow checker for Postgres & Supabase Row-Level Security (RLS)",
   "type": "module",
   "bin": {
@@ -13,7 +13,8 @@
     "./prober": "./dist/src/prober.js",
     "./snapshot": "./dist/src/snapshot.js",
     "./diagnostics": "./dist/src/diagnostics.js",
-    "./mcp": "./dist/src/mcp.js"
+    "./mcp": "./dist/src/mcp.js",
+    "./proof": "./dist/src/proof.js"
   },
   "scripts": {
     "build": "tsc",
