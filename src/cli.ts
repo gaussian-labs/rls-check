@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { scanAppAuthz } from "./app_authz.js";
 import { loadRlsConfig } from "./config.js";
 import { diffContracts, readContract, writeContract } from "./contract.js";
 import { formatMarkdownReport, formatSarifReport, formatTextReport } from "./diagnostics.js";
@@ -78,7 +79,8 @@ async function main() {
     console.log(
       [
         "Usage:",
-        "  rls-check [migrations-dir] [--snapshot schema.json] [--format text|json|sarif|markdown] [--config rls.toml]",
+        "  rls-check [migrations-dir] [--app-dir dir] [--snapshot schema.json] [--format text|json|sarif|markdown] [--config rls.toml]",
+        "  rls-check app [dir] [--format text|json|sarif|markdown]",
         "  rls-check contract [migrations-dir] [--snapshot schema.json] [--write [rls.contract.json]] [--accept-existing] [--config rls.toml]",
         "  rls-check diff [migrations-dir] [--snapshot schema.json] [--base rls.contract.json] [--format text|json|markdown] [--config rls.toml]",
         "  rls-check prove [migrations-dir] [--base rls.contract.json] [--key proof-key.json] [--write rls.proof.json] [--repo owner/name] [--base-sha SHA] [--head-sha SHA] [--prev prev.proof.json] [--config rls.toml]",
@@ -163,6 +165,33 @@ async function main() {
     process.exit(1);
   }
 
+  if (args[0] === "app") {
+    let appDir = ".";
+    let appFormat = "text";
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === "--format" && args[i + 1]) appFormat = args[++i];
+      else if (!args[i].startsWith("-")) appDir = args[i];
+    }
+    const res = scanAppAuthz(path.resolve(appDir));
+    const syntheticReport = {
+      elapsedMs: 0,
+      migrationsLoaded: 0,
+      replayStatus: "complete" as const,
+      failedMigrations: [],
+      tablesChecked: res.filesScanned,
+      probesRun: res.filesScanned,
+      warnings: [],
+      findings: res.findings,
+      contract: { version: 1 as const, tables: {}, views: {}, rpcs: {} },
+    };
+    if (appFormat === "json") console.log(JSON.stringify(res, null, 2));
+    else if (appFormat === "sarif") console.log(formatSarifReport(syntheticReport));
+    else if (appFormat === "markdown") console.log(formatMarkdownReport(syntheticReport));
+    else console.log(formatTextReport(syntheticReport));
+    const hasBlocking = res.findings.some((f) => f.severity === "CRITICAL" || f.severity === "HIGH");
+    process.exit(hasBlocking ? 1 : 0);
+  }
+
   const subcommand = args[0] === "contract" || args[0] === "diff" || args[0] === "prove" ? args[0] : "check";
   const rest = subcommand === "check" ? args : args.slice(1);
 
@@ -179,6 +208,7 @@ async function main() {
   let baseSha: string | null = null;
   let headSha: string | null = null;
   let prevProofPath: string | undefined;
+  let appDirArg: string | undefined;
   let tierArg: ProofTrustTier = "local-self-signed";
 
   for (let i = 0; i < rest.length; i++) {
@@ -203,6 +233,8 @@ async function main() {
       prevProofPath = rest[++i];
     } else if (a === "--tier" && rest[i + 1]) {
       tierArg = rest[++i] as ProofTrustTier;
+    } else if (a === "--app-dir" && rest[i + 1]) {
+      appDirArg = rest[++i];
     } else if (a === "--write") {
       writeFlag = true;
       if (rest[i + 1] && !rest[i + 1].startsWith("-")) {
@@ -232,6 +264,11 @@ async function main() {
         anonAllowedTables: cfg.anonAllowed,
         ignoreTables: cfg.ignoreTables,
       });
+
+  if (appDirArg) {
+    const appRes = scanAppAuthz(path.resolve(appDirArg));
+    report.findings.push(...appRes.findings);
+  }
 
   if (subcommand === "contract") {
     const blocking = report.findings.filter((f) => f.severity === "CRITICAL" || f.severity === "HIGH");
@@ -286,7 +323,7 @@ async function main() {
       })
     );
     const payload = buildProofPayload(report, {
-      adapterVersion: "0.5.0",
+      adapterVersion: "0.5.1",
       trustTier: tierArg,
       subject: { repo: repoArg, base_sha: baseSha, head_sha: headSha },
       preStateContract: baseContract,

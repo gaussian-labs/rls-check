@@ -92,6 +92,8 @@ $$;
 CREATE SCHEMA IF NOT EXISTS net;
 CREATE SCHEMA IF NOT EXISTS vault;
 CREATE SCHEMA IF NOT EXISTS realtime;
+CREATE SCHEMA IF NOT EXISTS pgmq;
+CREATE SCHEMA IF NOT EXISTS supabase_functions;
 GRANT USAGE ON SCHEMA realtime TO anon, authenticated, service_role;
 
 CREATE SCHEMA IF NOT EXISTS auth;
@@ -291,7 +293,7 @@ function splitSqlStatements(rawSql: string): string[] {
 const LEADING_TRIVIA = "(?:\\s|--[^\\n]*\\n|/\\*[\\s\\S]*?\\*/)*";
 
 const UNSUPPORTED_EXT_STMT_RE = new RegExp(
-  `^${LEADING_TRIVIA}CREATE\\s+EXTENSION\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting|pgjwt)["']?`,
+  `^${LEADING_TRIVIA}CREATE\\s+EXTENSION\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["']?(pg_net|pg_cron|pgsodium|supautils|pg_graphql|wrappers|supabase_vault|http|pg_stat_statements|moddatetime|postgis|pgrouting|pgjwt|pgmq|pgtap|plpgsql_check|hypopg|pgaudit|pg_repack|timescaledb|pg_partman|pg_hashids|dbdev|rum)["']?`,
   "i"
 );
 

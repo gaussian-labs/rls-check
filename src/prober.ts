@@ -1920,6 +1920,27 @@ export async function runRlsCheckFromFiles(
           }
 
           probesRun++;
+          const stAuthUpd = await execAsRole(db, "authenticated", claimsA, async () => {
+            const updB = await db.query(
+              `UPDATE storage.objects SET owner_id = $1 WHERE bucket_id = $2 AND name = $3 RETURNING 1;`,
+              [USER_A_ID, b.id, objB]
+            );
+            return updB.rows.length > 0;
+          });
+          if (stAuthUpd.ok && stAuthUpd.value) {
+            findings.push({
+              ruleId: "RLS-009",
+              severity: "CRITICAL",
+              table: `storage:${b.id}`,
+              file: loc.file,
+              line: loc.line,
+              title: `Cross-tenant UPDATE allowed on storage bucket \`${b.id}\``,
+              counterexample: `\`user_a\` modified metadata/ownership of \`user_b\`'s object (\`${objB}\`) in \`storage.objects\`.`,
+              help: `Restrict UPDATE policy on \`storage.objects\` for bucket \`${b.id}\` with both \`USING\` and \`WITH CHECK\` owner/folder checks.`,
+            });
+          }
+
+          probesRun++;
           const stAuthDel = await execAsRole(db, "authenticated", claimsA, async () => {
             const delB = await db.query(
               `DELETE FROM storage.objects WHERE bucket_id = $1 AND name = $2 RETURNING 1;`,
@@ -1995,7 +2016,13 @@ export async function runRlsCheck(
   }
   const baseName = path.basename(absDir);
   const files: MigrationFile[] = readdirSync(absDir)
-    .filter((f) => f.toLowerCase().endsWith(".sql"))
+    .filter((f) => {
+      const low = f.toLowerCase();
+      if (!low.endsWith(".sql")) return false;
+      // Skip rollback/down/seed SQL accidentally mixed into migrations dir
+      if (low.endsWith(".down.sql") || low.includes("_rollback") || low === "seed.sql") return false;
+      return true;
+    })
     .sort()
     .map((f) => ({
       rel: path.posix.join(baseName, f),
