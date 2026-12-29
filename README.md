@@ -39,22 +39,26 @@ https://mcp.gaussianlabs.dev/mcp
 
 Tools: `check_rls_sql` / `check_rls`, `check_rls_snapshot`, `diff_rls_contract`, `get_snapshot_sql`.
 
+[![rls-check MCP server](https://glama.ai/mcp/servers/gaussian-labs/rls-check/badges/score.svg)](https://glama.ai/mcp/servers/gaussian-labs/rls-check)
+
+Browse the server's tools, check its quality score, or test it online on [Glama MCP Inspector](https://glama.ai/mcp/servers/gaussian-labs/rls-check).
+
 ---
 
-## What It Checks (`v0.4.3`)
+## What It Checks (`v0.5.0`)
 
 - **`RLS-001` (`CRITICAL`):** RLS disabled on an exposed table
 - **`RLS-002` (`HIGH`):** `SECURITY DEFINER` function missing `SET search_path`
-- **`RLS-003` (`CRITICAL`):** Logged-out (`anon`) `SELECT` leak
+- **`RLS-003` (`CRITICAL`):** Logged-out (`anon`) `SELECT` or `INSERT` leak
 - **`RLS-004` (`CRITICAL`):** Cross-tenant `SELECT` leak
 - **`RLS-005` (`CRITICAL`):** Cross-tenant `UPDATE` / ownership reassignment
 - **`RLS-006` (`CRITICAL`):** Cross-tenant `INSERT` spoofing / `DELETE`
 - **`RLS-007` (`HIGH`/`CRITICAL`):** Views without `security_invoker = true` & exposed materialized views
-- **`RLS-008` (`HIGH`/`CRITICAL`):** Privileged `SECURITY DEFINER` RPCs missing caller auth checks (follows helper delegation)
+- **`RLS-008` (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`):** Privileged `SECURITY DEFINER` RPCs missing caller auth checks (tiered by PostgREST exposure & capability-token params)
 - **`RLS-009` (`HIGH`/`CRITICAL`):** Public Storage buckets & cross-tenant `storage.objects` leaks
 - **`RLS-010` (`CRITICAL`):** Policies trusting self-editable `user_metadata` instead of `app_metadata`
-- **`RLS-011` (`HIGH`):** Self-row escalation (policy-referenced columns mutable via own-row `UPDATE`)
-- **`RLS-012` (`MEDIUM`, advisory):** Slow row-by-row auth checks (suggests `(select auth.uid())`)
+- **`RLS-011` (`HIGH`):** Self-row escalation (per-table alias-aware policy-referenced columns)
+- **`RLS-012` (`LOW`, non-blocking perf advisory):** Slow row-by-row auth checks (suggests `(select auth.uid())`)
 
 ---
 
