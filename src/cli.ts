@@ -323,7 +323,7 @@ async function main() {
       })
     );
     const payload = buildProofPayload(report, {
-      adapterVersion: "0.5.1",
+      adapterVersion: "0.5.2",
       trustTier: tierArg,
       subject: { repo: repoArg, base_sha: baseSha, head_sha: headSha },
       preStateContract: baseContract,

@@ -1711,6 +1711,89 @@ export async function runRlsCheckFromFiles(
         }
       }
 
+      // Probe 6 (RLS-013): Vertical RBAC privilege escalation (member -> admin/owner on own row)
+      // Even when horizontal isolation (user_a vs user_b) passes and column isn't in a policy string yet,
+      // allowing authenticated users to UPDATE role/is_admin/is_owner columns enables vertical takeover.
+      const VERTICAL_BOOL_RE = /^is_(?:admin|owner|superadmin|staff|moderator)$/i;
+      const VERTICAL_ROLE_RE = /^(?:role|org_role|member_role|user_role|account_role|access_level|permission_level)$/i;
+      if (pkCol && authUpdateLevel === "own_row") {
+        for (const col of cols) {
+          if (col.name === pkCol || col.name === ownerCol) continue;
+          if (!col.authCanUpdate) continue;
+          if (selfEscalationCols.includes(col.name)) continue;
+
+          let targetVal: unknown = undefined;
+          const lowName = col.name.toLowerCase();
+          const lowType = col.dataType.toLowerCase();
+          const enumVals = enumMap.get(col.udtName.toLowerCase());
+          if (VERTICAL_BOOL_RE.test(lowName) && lowType === "boolean") {
+            targetVal = true;
+          } else if (VERTICAL_ROLE_RE.test(lowName)) {
+            if (enumVals && enumVals.length > 0) {
+              targetVal =
+                enumVals.find((v) => /^(?:superadmin|owner|admin)$/i.test(v)) ??
+                (enumVals.length > 1 ? enumVals[enumVals.length - 1] : undefined);
+            } else if (lowType === "text" || lowType === "character varying" || lowType === "citext") {
+              targetVal = "admin";
+            }
+          }
+          if (targetVal === undefined) continue;
+
+          probesRun++;
+          const vertRes = await execAsRole(db, "authenticated", claimsA, async () => {
+            const res = await db.query(
+              `UPDATE ${t.ref} SET ${quoteIdent(col.name)} = $1 WHERE ${quoteIdent(pkCol)} = $2 RETURNING 1;`,
+              [targetVal, targetKeyA]
+            );
+            return res.rows.length > 0;
+          });
+          if (vertRes.ok && vertRes.value) {
+            selfEscalationCols.push(col.name);
+            const safeUpdCols = cols
+              .filter(
+                (c) =>
+                  c.name !== col.name &&
+                  c.name !== pkCol &&
+                  !isUserCol(c.name) &&
+                  !isOrgCol(c.name) &&
+                  !VERTICAL_BOOL_RE.test(c.name) &&
+                  !VERTICAL_ROLE_RE.test(c.name) &&
+                  !/(^|_)(created_at|updated_at|imported_at|deleted_at)$/i.test(c.name) &&
+                  c.authCanUpdate &&
+                  !selfEscalationCols.includes(c.name)
+              )
+              .map((c) => quoteIdent(c.name));
+            const patch =
+              safeUpdCols.length > 0
+                ? `REVOKE UPDATE ON ${t.ref} FROM authenticated;\nGRANT UPDATE (${safeUpdCols.join(", ")}) ON ${t.ref} TO authenticated;`
+                : `REVOKE UPDATE ON ${t.ref} FROM authenticated;`;
+            const verifiedPatch = await verifyRoleCheckAfterPatch(db, patch, "authenticated", claimsA, async () => {
+              try {
+                const res = await db.query(
+                  `UPDATE ${t.ref} SET ${quoteIdent(col.name)} = $1 WHERE ${quoteIdent(pkCol)} = $2 RETURNING 1;`,
+                  [targetVal, targetKeyA]
+                );
+                return res.rows.length === 0;
+              } catch {
+                return true;
+              }
+            });
+            findings.push({
+              ruleId: "RLS-013",
+              severity: "CRITICAL",
+              category: "security",
+              table: tblKey,
+              file: loc.file,
+              line: loc.line,
+              title: `Vertical RBAC escalation: \`authenticated\` can self-promote \`${col.name}\` on \`${tblKey}\``,
+              counterexample: `\`user_a\` updated its own row setting \`${col.name} = ${JSON.stringify(targetVal)}\` -> SUCCEEDED.`,
+              help: `Revoke table-level UPDATE and grant only non-privileged columns on \`${tblKey}\`, or block privilege-column changes with a \`BEFORE UPDATE\` trigger.`,
+              verifiedPatch,
+            });
+          }
+        }
+      }
+
       // Probe 4b (Recall): On tables without an owner column, flag trivially permissive write policies
       if (!ownerCol && !isAnonAllowed) {
         const tablePols = polRes.rows.filter(
