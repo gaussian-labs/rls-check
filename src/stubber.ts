@@ -270,10 +270,11 @@ function splitSqlStatements(rawSql: string): string[] {
       continue;
     }
     if (ch === "$") {
-      const tagMatch = rawSql.slice(i).match(/^\$[a-zA-Z_0-9]*\$/);
-      if (tagMatch) {
-        const tag = tagMatch[0];
-        const endIdx = rawSql.indexOf(tag, i + tag.length);
+      let j = i + 1;
+      while (j < n && /[a-zA-Z_0-9]/.test(rawSql[j])) j++;
+      if (j < n && rawSql[j] === "$") {
+        const tag = rawSql.slice(i, j + 1);
+        const endIdx = rawSql.indexOf(tag, j + 1);
         if (endIdx >= 0) {
           i = endIdx + tag.length;
           continue;

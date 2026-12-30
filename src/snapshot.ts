@@ -233,9 +233,10 @@ export function snapshotToMigrationSql(raw: SnapshotSchema): string {
 
   for (const t of raw.tables || []) {
     const colDefs = t.columns.map((c) => {
-      const parts = [`  ${qIdent(c.name)} ${c.type}`];
+      const safeType = c.type.replace(/;/g, "").trim();
+      const parts = [`  ${qIdent(c.name)} ${safeType}`];
       if (c.notNull) parts.push("NOT NULL");
-      if (c.defaultExpr) parts.push(`DEFAULT ${c.defaultExpr}`);
+      if (c.defaultExpr) parts.push(`DEFAULT ${c.defaultExpr.replace(/;/g, "").trim()}`);
       return parts.join(" ");
     });
     if (t.primaryKey && t.primaryKey.length > 0) {
@@ -279,7 +280,8 @@ export function snapshotToMigrationSql(raw: SnapshotSchema): string {
     if (v.kind === "m") {
       lines.push(`CREATE MATERIALIZED VIEW ${ref} AS ${def};`);
     } else {
-      const opts = v.reloptions && v.reloptions.length > 0 ? ` WITH (${v.reloptions.join(", ")})` : "";
+      const safeOpts = (v.reloptions || []).filter((o) => /^[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*[a-zA-Z0-9_.'-]+$/.test(o.trim()));
+      const opts = safeOpts.length > 0 ? ` WITH (${safeOpts.join(", ")})` : "";
       lines.push(`CREATE OR REPLACE VIEW ${ref}${opts} AS ${def};`);
     }
     lines.push(`REVOKE SELECT ON ${ref} FROM anon, authenticated;`);
@@ -290,15 +292,18 @@ export function snapshotToMigrationSql(raw: SnapshotSchema): string {
   for (const p of raw.policies || []) {
     const ref = `${qIdent(p.schema)}.${qIdent(p.table)}`;
     const mode = p.permissive.toUpperCase() === "RESTRICTIVE" ? "AS RESTRICTIVE" : "AS PERMISSIVE";
-    const roles = p.roles.length > 0 ? p.roles.join(", ") : "public";
+    const allowedCmds = new Set(["SELECT", "INSERT", "UPDATE", "DELETE", "ALL"]);
+    const cmdUpper = p.cmd.toUpperCase();
+    const safeCmd = allowedCmds.has(cmdUpper) ? cmdUpper : "ALL";
+    const roles = p.roles.length > 0 ? p.roles.map((r) => (r.toLowerCase() === "public" ? "public" : qIdent(r))).join(", ") : "public";
     const clauses = [
       `CREATE POLICY ${qIdent(p.name)} ON ${ref}`,
       mode,
-      `FOR ${p.cmd.toUpperCase()}`,
+      `FOR ${safeCmd}`,
       `TO ${roles}`,
     ];
-    if (p.qual) clauses.push(`USING (${p.qual})`);
-    if (p.withCheck) clauses.push(`WITH CHECK (${p.withCheck})`);
+    if (p.qual) clauses.push(`USING (${p.qual.replace(/;/g, "")})`);
+    if (p.withCheck) clauses.push(`WITH CHECK (${p.withCheck.replace(/;/g, "")})`);
     lines.push(clauses.join(" ") + ";");
   }
 

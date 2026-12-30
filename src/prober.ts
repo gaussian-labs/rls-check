@@ -181,10 +181,11 @@ export function stripPgCommentsAndStrings(src: string): string {
     }
 
     if (ch === "$") {
-      const tagMatch = src.slice(i).match(/^\$[a-zA-Z_0-9]*\$/);
-      if (tagMatch) {
-        const tag = tagMatch[0];
-        const endIdx = src.indexOf(tag, i + tag.length);
+      let j = i + 1;
+      while (j < n && /[a-zA-Z_0-9]/.test(src[j])) j++;
+      if (j < n && src[j] === "$") {
+        const tag = src.slice(i, j + 1);
+        const endIdx = src.indexOf(tag, j + 1);
         if (endIdx >= 0) {
           i = endIdx + tag.length;
           out.push(" ");
@@ -507,12 +508,14 @@ export async function runRlsCheckFromFiles(
     uuid_ossp,
   };
   if (/\bbtree_gist\b/i.test(allSql)) extensions.btree_gist = btree_gist;
-  if (/\bcitext\b/i.test(allSql)) extensions.citext = citext;
-  if (/\bhstore\b/i.test(allSql)) extensions.hstore = hstore;
-  if (/\bltree\b/i.test(allSql)) extensions.ltree = ltree;
-  if (/\bpg_trgm\b|\bgin_trgm_ops\b|\bgist_trgm_ops\b/i.test(allSql)) extensions.pg_trgm = pg_trgm;
-  if (/\bunaccent\b/i.test(allSql)) extensions.unaccent = unaccent;
-  const needsVector = /\bpgvector\b|\bvector\s*\(|\bextensions\.vector\b/i.test(allSql);
+  // Strip SQL comments and string literals before matching extension names so comments cannot force WASM extension loads
+  const extensionScanSql = stripPgCommentsAndStrings(allSql);
+  if (/\bcitext\b/i.test(extensionScanSql)) extensions.citext = citext;
+  if (/\bhstore\b/i.test(extensionScanSql)) extensions.hstore = hstore;
+  if (/\bltree\b/i.test(extensionScanSql)) extensions.ltree = ltree;
+  if (/\bpg_trgm\b|\bgin_trgm_ops\b|\bgist_trgm_ops\b/i.test(extensionScanSql)) extensions.pg_trgm = pg_trgm;
+  if (/\bunaccent\b/i.test(extensionScanSql)) extensions.unaccent = unaccent;
+  const needsVector = /\bpgvector\b|\bvector\s*\(|\bextensions\.vector\b/i.test(extensionScanSql);
   if (needsVector) extensions.vector = vector;
 
   const db = new PGlite({ extensions: extensions as never });
@@ -534,8 +537,13 @@ export async function runRlsCheckFromFiles(
       await db.exec(STATEMENT_TIMEOUT_SQL);
       const pre = preprocessMigrationSQL(f.content);
       warnings.push(...pre.warnings);
+      // Neutralize attempts by untrusted migration SQL to disable or reset statement_timeout
+      const safeMigrationSql = pre.sql.replace(
+        /\b(?:SET(?:\s+LOCAL|\s+SESSION)?\s+statement_timeout\s*(?:=|TO)\s*[^;]+|RESET\s+(?:statement_timeout|ALL))\b/gi,
+        "SELECT 1 /* neutralized timeout override */"
+      );
       try {
-        await db.exec(pre.sql);
+        await db.exec(safeMigrationSql);
       } catch (err) {
         const msg = (err instanceof Error ? err.message : String(err)).split("\n")[0];
         failedMigrations.push({ file: f.rel, error: msg });
