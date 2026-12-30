@@ -30,4 +30,4 @@ runs:
         if [ -n "$RLS_CONFIG" ]; then
           ARGS+=("--config" "$RLS_CONFIG")
         fi
-        npx --yes rls-check-cli@0.4.3 "${ARGS[@]}"
+        npx --yes rls-check-cli@0.5.2 "${ARGS[@]}"

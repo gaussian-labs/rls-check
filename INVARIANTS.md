@@ -3,8 +3,8 @@
 Read this before proposing features, rules, or refactors. Coding agents make code cheap; these invariants protect **trust, precision, and product taste**.
 
 ## 1. Identity (What `rls-check` IS and IS NOT)
-- **IS:** A sub-second, zero-credential PGlite WASM borrow checker that proves Postgres/Supabase RLS access boundaries offline by executing adversarial role probes and enforcing a git-committed `rls.contract.json`.
-- **IS NOT:** A hosted prod database monitor, a TypeScript/Next.js secret scanner, a destructive-DDL linter (`DROP`/`TRUNCATE`), or a SOC 2 PDF generator.
+- **IS:** A sub-second, zero-credential PGlite WASM borrow checker that proves Postgres/Supabase RLS access boundaries offline by executing adversarial role probes, enforcing a git-committed `rls.contract.json`, signing optional `gl-proof/v1` Ed25519 receipts, and offering an opt-in local server-side AuthZ bypass check (`rls-check app` / `--app-dir` for `APP-001`–`004`: unauthenticated `service_role`, client-prefixed secrets, `getSession()`, unsigned webhooks).
+- **IS NOT:** A hosted prod database monitor, a general XSS/CSRF/dependency-CVE scanner, a destructive-DDL linter (`DROP`/`TRUNCATE`), or a SOC 2 PDF generator.
 
 ## 2. Trust & Privacy Boundaries
 - **Zero DB credentials on hosted infra:** `rls-check-app` must never ask for, accept, or store customer Postgres DSNs. Live schema drift (when added) must run strictly via a zero-row pure-SQL catalog snapshot inside the user's own CI/DBA boundary (`rls-check --snapshot schema.json`).

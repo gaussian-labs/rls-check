@@ -37,7 +37,8 @@ https://mcp.gaussianlabs.dev/mcp
 }
 ```
 
-Tools: `check_rls_sql` / `check_rls`, `check_rls_snapshot`, `diff_rls_contract`, `get_snapshot_sql`.
+- **Remote HTTP tools (`https://mcp.gaussianlabs.dev/mcp`):** `check_rls_sql`, `check_rls_snapshot`, `get_snapshot_sql`.
+- **Local `stdio` tools (`npx -y rls-check-cli mcp`):** `check_rls`, `diff_rls_contract`, `get_snapshot_sql`.
 
 [![rls-check MCP server](https://glama.ai/mcp/servers/gaussian-labs/rls-check/badges/score.svg)](https://glama.ai/mcp/servers/gaussian-labs/rls-check)
 
@@ -45,7 +46,7 @@ Browse the server's tools, check its quality score, or test it online on [Glama 
 
 ---
 
-## What It Checks (`v0.5.0`)
+## What It Checks (`v0.5.2`)
 
 - **`RLS-001` (`CRITICAL`):** RLS disabled on an exposed table
 - **`RLS-002` (`HIGH`):** `SECURITY DEFINER` function missing `SET search_path`
@@ -55,10 +56,12 @@ Browse the server's tools, check its quality score, or test it online on [Glama 
 - **`RLS-006` (`CRITICAL`):** Cross-tenant `INSERT` spoofing / `DELETE`
 - **`RLS-007` (`HIGH`/`CRITICAL`):** Views without `security_invoker = true` & exposed materialized views
 - **`RLS-008` (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`):** Privileged `SECURITY DEFINER` RPCs missing caller auth checks (tiered by PostgREST exposure & capability-token params)
-- **`RLS-009` (`HIGH`/`CRITICAL`):** Public Storage buckets & cross-tenant `storage.objects` leaks
+- **`RLS-009` (`HIGH`/`CRITICAL`):** Public Storage buckets & cross-tenant `storage.objects` `SELECT`/`INSERT`/`UPDATE`/`DELETE` leaks
 - **`RLS-010` (`CRITICAL`):** Policies trusting self-editable `user_metadata` instead of `app_metadata`
 - **`RLS-011` (`HIGH`):** Self-row escalation (per-table alias-aware policy-referenced columns)
 - **`RLS-012` (`LOW`, non-blocking perf advisory):** Slow row-by-row auth checks (suggests `(select auth.uid())`)
+- **`RLS-013` (`CRITICAL`):** Vertical RBAC escalation (`authenticated` self-promoting `role`, `is_admin`, `is_owner`, etc. on own row)
+- **`APP-001`–`APP-004` (opt-in local `rls-check app` / `--app-dir`):** Unauthenticated `SUPABASE_SERVICE_ROLE_KEY`, client-prefixed secret leaks, server `getSession()` without `getUser()`, and webhooks missing signature verification
 
 ---
 
@@ -76,6 +79,15 @@ npx rls-check-cli diff --snapshot schema.json --base rls.contract.json
 
 # Install Claude Code hook (auto-runs on SQL edits)
 npx rls-check-cli init
+
+# Opt-in local server-side AuthZ bypass scan (Next.js / Edge Functions / API routes)
+npx rls-check-cli app .
+npx rls-check-cli supabase/migrations --app-dir .
+
+# Signed gl-proof/v1 Ed25519 state-transition receipts
+npx rls-check-cli keygen --out proof-key.json
+npx rls-check-cli prove supabase/migrations --base rls.contract.json --key proof-key.json --write rls.proof.json
+npx rls-check-cli verify rls.proof.json --require-pass
 
 # PR-ready Markdown or GitHub Code Scanning SARIF
 npx rls-check-cli --format markdown
